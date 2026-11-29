@@ -255,10 +255,16 @@ def install_menu():
     def with_followup():
         menu = previous()
         rows = menu.get("keyboard", [])
-        if not any(BUTTON == cell.get("text") for row in rows for cell in row):
-            insert_at = next((i + 1 for i, row in enumerate(rows)
-                              if any(cell.get("text") == "🧾 Facturation" for cell in row)), len(rows))
-            rows.insert(insert_at, [{"text": BUTTON}])
+        if any(BUTTON == cell.get("text") for row in rows for cell in row):
+            return menu
+
+        followup_button = {"text": BUTTON}
+        for index, row in enumerate(rows):
+            if any(cell.get("text") == "🧾 Facturation" for cell in row):
+                rows[index] = [*row, followup_button]
+                break
+        else:
+            rows.append([followup_button])
         return menu
 
     legacy.main_menu = with_followup
