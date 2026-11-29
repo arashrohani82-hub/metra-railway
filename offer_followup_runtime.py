@@ -39,7 +39,13 @@ def local_now():
 def followup_main_menu():
     menu = _base_main_menu()
     keyboard = list(menu.get("keyboard") or [])
-    keyboard.insert(4 if len(keyboard) >= 4 else len(keyboard), [{"text": "📬 Suivi offres"}])
+    followup_button = {"text": "📬 Suivi offres"}
+    for index, row in enumerate(keyboard):
+        if any(cell.get("text") == "📝 Nouvelle offre" for cell in row):
+            keyboard[index] = [*row, followup_button]
+            break
+    else:
+        keyboard.append([followup_button])
     menu["keyboard"] = keyboard
     return menu
 
