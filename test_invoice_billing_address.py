@@ -89,3 +89,63 @@ def test_pdf_separates_billing_and_project_addresses():
     assert '200 Billing Avenue' in text
     assert '100 Project Street' in text
     assert text.index('200 Billing Avenue') < text.index('100 Project Street')
+
+def _converted_register(data, accepted_price, duplicate=False):
+    from openpyxl import Workbook
+    wb = Workbook()
+    ws = wb.active
+    ws.title = 'data 2026'
+    ws.append(['Description', 'Status', 'Accepted Price', 'Project Code'])
+    ws.append([data['odsNum'], 'Accept', accepted_price, data['project_folder']])
+    if duplicate:
+        ws.append([data['odsNum'], 'Accept', accepted_price, data['project_folder']])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def test_invoice_options_reads_fresh_price_for_existing_converted_offer():
+    data = setup_data()
+    data['odsNum'] = 'ODS26-990-GEO-TST'
+    data['price'] = 8400
+    content = _converted_register(data, 7700)
+    with patch.object(app, 'tg') as tg, patch.object(app, 'save_user_data'), \
+         patch.object(app, 'microsoft_email_config', return_value={'EMAIL_SENDER': 'sender@example.test'}), \
+         patch.object(app, 'graph_access_token', return_value='test-token'), \
+         patch.object(app, 'download_onedrive_path', return_value=content), \
+         patch.object(control, 'project_billed_total', return_value=(0, [])), \
+         patch.object(control, '_receipt_summary', return_value='No payments'):
+        control.show_invoice_options_control(USER, str(USER))
+        assert '7,700.00' in tg.call_args.args[1]
+        assert data['price'] == 7700
+        assert data['quoted_price'] == 8400
+
+
+def test_invoice_confirmation_requires_new_preview_after_fee_change_and_unique_link():
+    data = setup_data()
+    data['odsNum'] = 'ODS26-990-GEO-TST'
+    data['price'] = 8400
+    data['invoice_po_confirmed'] = True
+    data['pending_invoice'] = {'percentage': 25, 'contract_price': '8400',
+                               'project_folder': data['project_folder'], 'ods_ref': data['odsNum']}
+    content = _converted_register(data, 7700)
+    with patch.object(app, 'tg') as tg, patch.object(app, 'save_user_data'), \
+         patch.object(control, '_billing_address_is_confirmed', return_value=True), \
+         patch.object(app, 'microsoft_email_config', return_value={'EMAIL_SENDER': 'sender@example.test'}), \
+         patch.object(app, 'graph_access_token', return_value='test-token'), \
+         patch.object(app, 'download_onedrive_path', return_value=content) as download, \
+         patch.object(control, '_original_issue_invoice') as issue:
+        control.issue_invoice_with_confirmed_address(USER, str(USER))
+        assert 'nouvel aperçu' in tg.call_args.args[1]
+        assert not data['pending_invoice']
+        issue.assert_not_called()
+        data['pending_invoice'] = {'percentage': 25, 'contract_price': '7700',
+                                   'project_folder': data['project_folder'], 'ods_ref': data['odsNum']}
+        data['price'] = 7700
+        download.return_value = _converted_register(data, 7700, duplicate=True)
+        control.issue_invoice_with_confirmed_address(USER, str(USER))
+        assert 'vérification du prix accepté impossible' in tg.call_args.args[1]
+        issue.assert_not_called()
+        download.return_value = content
+        control.issue_invoice_with_confirmed_address(USER, str(USER))
+        issue.assert_called_once_with(USER, str(USER))

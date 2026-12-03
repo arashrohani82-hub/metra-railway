@@ -3,7 +3,9 @@ import logging
 import re
 import urllib.parse
 
+import openpyxl
 from pypdf import PdfReader
+from offer_identity import reference as ods_reference
 import requests
 
 import invoice_preview_runtime as preview
@@ -292,6 +294,57 @@ def _receipt_summary(data, contract):
     )
 
 
+def _live_accepted_fee(data):
+    """Read a converted offer only if both exact identities match one accepted row."""
+    ref = ods_reference(data.get('odsNum') or data.get('selected_offer_ref'))
+    if not ref:
+        return None  # Older, manually registered projects need not have an ODS.
+    folder = str(data.get('project_folder') or '').strip().upper()
+    code = runtime._project_number(folder)
+    if not code:
+        raise ValueError('Numéro de projet introuvable.')
+    config = legacy.microsoft_email_config()
+    content = legacy.download_onedrive_path(
+        legacy.graph_access_token(), config['EMAIL_SENDER'], legacy.ODS_LIST_PATH)
+    workbook = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+    rows = []
+    try:
+        for sheet in workbook.worksheets:
+            if not str(sheet.title).casefold().startswith('data '):
+                continue
+            values = iter(sheet.iter_rows(values_only=True))
+            columns = {str(v or '').strip().casefold(): i for i, v in enumerate(next(values, ()))}
+            if not {'description', 'project code', 'accepted price', 'status'} <= columns.keys():
+                continue
+            for row in values:
+                row_ref = ods_reference(row[columns['description']])
+                row_folder = str(row[columns['project code']] or '').strip().upper()
+                row_code = runtime._project_number(row_folder)
+                if row_ref != ref and row_code != code:
+                    continue
+                # Accept a number-only code, a short ID with the matching suffix,
+                # or the exact folder. Reject links to a neighbouring proposal.
+                if (row_ref != ref or row_code != code
+                        or not (row_folder in {code, folder} or row_folder == _project_token(data))
+                        or str(row[columns['status']] or '').strip().casefold() != 'accept'):
+                    raise ValueError('Le lien entre l’offre et le projet ne correspond pas dans List.xlsx.')
+                rows.append(legacy.money(row[columns['accepted price']]))
+        if len(rows) != 1 or rows[0] <= 0:
+            raise ValueError('Prix accepté absent, ambigu ou invalide dans List.xlsx.')
+        return rows[0]
+    finally:
+        workbook.close()
+
+
+def _refresh_accepted_fee(data):
+    agreed = _live_accepted_fee(data)
+    if agreed is not None and legacy.money(data.get('price') or 0) != agreed:
+        data.setdefault('quoted_price', data.get('price'))
+        data['price'] = float(agreed)
+        data['pending_invoice'] = None
+        legacy.save_user_data()
+
+
 def show_invoice_options_control(chat_id, uid):
     uid = str(uid)
     data = legacy.user_data.get(uid, {})
@@ -313,6 +366,7 @@ def show_invoice_options_control(chat_id, uid):
     legacy.save_user_data()
 
     try:
+        _refresh_accepted_fee(data)
         status = _invoice_status(data)
     except Exception as exc:
         logger.exception('Unable to calculate cumulative invoicing')
@@ -370,6 +424,7 @@ def show_invoice_preview_control(chat_id, uid, percentage=None, fixed_amount=Non
         return
 
     try:
+        _refresh_accepted_fee(data)
         status = _invoice_status(data)
         values = legacy.invoice_values(
             data.get('price') or 0,
@@ -437,6 +492,23 @@ def issue_invoice_with_confirmed_address(chat_id, uid):
     data = legacy.user_data.get(str(uid), {})
     if not _billing_address_is_confirmed(data) or not data.get('pending_invoice') or not data.get('invoice_po_confirmed'):
         legacy.tg(chat_id, '⛔ Confirmez l’adresse et le bon de commande (ou choisissez sans bon de commande), puis vérifiez le nouvel aperçu PDF avant l’envoi.')
+        return
+    try:
+        agreed = _live_accepted_fee(data)
+        if agreed is not None:
+            pending = data['pending_invoice']
+            if (pending.get('project_folder') != data.get('project_folder')
+                    or ods_reference(pending.get('ods_ref')) != ods_reference(
+                        data.get('odsNum') or data.get('selected_offer_ref'))
+                    or legacy.money(pending.get('contract_price') or 0) != agreed
+                    or legacy.money(data.get('price') or 0) != agreed):
+                data['pending_invoice'] = None
+                legacy.save_user_data()
+                legacy.tg(chat_id, "⛔ Prix du contrat ou projet modifié. Créez un nouvel aperçu avant l’envoi.")
+                return
+    except Exception as exc:
+        logger.exception('Unable to verify accepted contract before invoice issuance')
+        legacy.tg(chat_id, f"⛔ Facture non envoyée : vérification du prix accepté impossible. {exc}")
         return
     return _original_issue_invoice(chat_id, uid)
 

@@ -1,5 +1,6 @@
 import urllib.parse
 import re
+import secrets
 import hmac
 import html
 import copy
@@ -25,7 +26,7 @@ from invoice_engine import (
 from concurrent.futures import ThreadPoolExecutor
 from quote_sms import notify_quote, operator_message as sms_operator_message
 from email_inline_logo import LOGO_SOURCE, inline_logo_attachment
-from offer_identity import ODS_PATTERN
+from offer_identity import ODS_PATTERN, reference as ods_identifier
 from payment_receipts import money, parse_amount
 
 logging.basicConfig(level=logging.INFO)
@@ -549,7 +550,7 @@ def history_data_copy(data):
     clean = json.loads(json.dumps(data, ensure_ascii=False))
     for key in (
         'email_sending', 'project_creating', 'extracting', 'waiting_field',
-        'waiting_price', 'waiting_offer_search',
+        'waiting_price', 'waiting_offer_search', 'offer_price_input', 'offer_price_preview',
     ):
         clean.pop(key, None)
     return clean
@@ -642,8 +643,9 @@ def show_offer_conversion_confirmation(chat_id, uid, ref):
         f"Envoyée : {record.get('sent_at') or 'Non indiqué'}\n"
         f"Montant proposé : {quoted:,.2f} $ avant taxes",
         [
-            [{'text': '✅ Créer le projet', 'callback_data': f'offer_convert:{ref}'}],
-            [{'text': '💰 Appliquer un rabais', 'callback_data': f'offer_rabais:{ref}'}],
+            [{'text': '🏷 Rabais à déduire', 'callback_data': f'offer_rabais:{ref}'}],
+            [{'text': '💰 Prix final convenu', 'callback_data': f'offer_prix:{ref}'}],
+            [{'text': '➡️ Aucun changement de prix', 'callback_data': f'offer_same:{ref}'}],
             [
                 {'text': '❌ Refused', 'callback_data': f'offer_status:Refused:{ref}'},
                 {'text': '🔒 Closed', 'callback_data': f'offer_status:Closed:{ref}'},
@@ -655,13 +657,38 @@ def show_offer_conversion_confirmation(chat_id, uid, ref):
 
 
 DISCOUNT_PROMPT = "💰 "
+_OFFER_PRICE_MAX_SECONDS = 15 * 60
+
+
+def _quoted_offer_price(data):
+    return money(data.get('quoted_price') or data.get('price') or 0)
 
 
 def _offer_discount_amounts(data, amount):
-    quoted = money(data.get('quoted_price', data.get('price') or 0))
-    if not 0 < amount < quoted:
-        raise ValueError('Le montant convenu doit être positif et inférieur au montant proposé.')
+    quoted = _quoted_offer_price(data)
+    if not 0 < amount <= quoted:
+        raise ValueError('Le prix final doit être positif et ne pas dépasser le prix proposé.')
     return quoted, quoted - amount
+
+
+def _offer_conversion_price_preview(chat_id, uid, ref, data, amount):
+    quoted, discount = _offer_discount_amounts(data, amount)
+    nonce = secrets.token_urlsafe(12)
+    session = user_data.setdefault(uid, {})
+    session.pop('offer_price_input', None)
+    session['offer_price_preview'] = {
+        'nonce': nonce, 'chat': chat_id, 'ref': ref,
+        'agreed_cents': str(int(amount * 100)), 'quoted_cents': str(int(quoted * 100)),
+        'until': time.time() + _OFFER_PRICE_MAX_SECONDS,
+    }
+    save_user_data()
+    tg(chat_id,
+       f"📁 {ref} — Confirmez les montants avant taxes\n\n"
+       f"Prix proposé : {quoted:,.2f} $\nRabais : {discount:,.2f} $\n"
+       f"Prix final convenu : {quoted:,.2f} $ − {discount:,.2f} $ = {amount:,.2f} $",
+       [[{'text': '✅ Confirmer et créer le projet',
+          'callback_data': f'offer_pok:{ref}:{nonce}'}],
+        [{'text': '⬅️ Modifier ou annuler', 'callback_data': f'offer_pick:{ref}'}]])
 
 
 def handle_offer_discount(update):
@@ -672,51 +699,100 @@ def handle_offer_discount(update):
         return False
     uid = str(actor['id'])
     chat_id = (message.get('chat') or {}).get('id')
+    if chat_id is None:
+        return False
     action, _, payload = str(callback.get('data') or '').partition(':')
-    if action in ('offer_rabais', 'offer_rabais_apply'):
-        ref, _, cents = payload.partition(':')
+    session = user_data.get(uid, {})
+    pending = session.get('offer_price_input')
+    text = str(message.get('text') or '').strip() if not callback else ''
+    mode = None
+    if callback:
+        clear_input = session.pop('offer_price_input', None)
+        clear_preview = action != 'offer_pok' and session.pop('offer_price_preview', None)
+        if clear_input or clear_preview:
+            save_user_data()
+        if action not in {'offer_rabais', 'offer_prix', 'offer_same', 'offer_pok',
+                          'offer_convert', 'offer_rabais_apply'}:
+            return False
+        ref, _, amounts = payload.partition(':')
         _ack_offer_discount(callback)
-    elif not callback:
+    else:
         reply = message.get('reply_to_message') or {}
         prompt = str(reply.get('text') or '').partition('\n')[0]
-        match = re.fullmatch(rf'{DISCOUNT_PROMPT}({ODS_PATTERN})', prompt)
         bot_id = str(BOT_TOKEN or '').partition(':')[0]
-        if not (bot_id and str(reply.get('from', {}).get('id')) == bot_id
-                and match and message.get('text')):
+        match = re.fullmatch(rf'{DISCOUNT_PROMPT}(?:(RABAIS|PRIX) )?({ODS_PATTERN})', prompt)
+        if text and match and bot_id and str(reply.get('from', {}).get('id')) == bot_id:
+            mode, ref = match.groups()
+            if not mode:
+                # The old prompt called the same input both a discount and a
+                # final amount. Never guess the intent of an old reply.
+                show_offer_conversion_confirmation(chat_id, uid, ref)
+                return True
+            if not (pending and pending.get('chat') == chat_id and pending.get('ref') == ref
+                    and pending.get('mode') == mode and time.time() <= pending.get('until', 0)):
+                tg(chat_id, "⚠️ Cette saisie est expirée. Choisissez à nouveau le type de montant.")
+                show_offer_conversion_confirmation(chat_id, uid, ref)
+                return True
+        elif pending and pending.get('chat') == chat_id and text:
+            if text.startswith('/') or text in {'📝 Nouvelle offre', '📝 New proposal',
+                                                '📬 Suivi offres', '🧾 Facturation',
+                                                '📨 Suivi des factures', '📁 Convertir une offre en projet'}:
+                session.pop('offer_price_input', None)
+                save_user_data()
+                return False
+            mode, ref = pending['mode'], pending['ref']
+            if time.time() > pending.get('until', 0):
+                session.pop('offer_price_input', None)
+                save_user_data()
+                tg(chat_id, "⚠️ Cette saisie est expirée. Choisissez à nouveau le type de montant.")
+                show_offer_conversion_confirmation(chat_id, uid, ref)
+                return True
+        else:
             return False
-        ref = match.group(1)
-    else:
-        return False
 
     record = offers_history.get(uid, {}).get(ref)
-    if not record or record.get('converted'):
+    if not record or record.get('converted') or action in {'offer_convert', 'offer_rabais_apply'}:
+        # Invalidate stale/ambiguous pre-fix create buttons as well.
         show_offer_conversion_confirmation(chat_id, uid, ref)
         return True
-    if action == 'offer_rabais':
-        tg(chat_id, f"{DISCOUNT_PROMPT}{ref}\n\nRépondez avec le montant convenu avant taxes. Exemple : 6500 ou 6 500,50.",
+    data = record.get('data') or {}
+    if action in {'offer_rabais', 'offer_prix'}:
+        mode = 'RABAIS' if action == 'offer_rabais' else 'PRIX'
+        session['offer_price_input'] = {'chat': chat_id, 'ref': ref, 'mode': mode,
+                                        'until': time.time() + _OFFER_PRICE_MAX_SECONDS}
+        user_data[uid] = session
+        save_user_data()
+        instructions = (
+            "Entrez le rabais à déduire, PAS le prix final. Exemple : 350"
+            if mode == 'RABAIS' else
+            "Entrez le prix final convenu avant taxes, PAS le rabais. Exemple : 7800"
+        )
+        tg(chat_id, f"{DISCOUNT_PROMPT}{mode} {ref}\n\n{instructions}",
            reply_markup={'force_reply': True})
-    elif action == 'offer_rabais_apply':
-        if re.fullmatch(r'[0-9]{1,15}', cents):
-            executor.submit(do_create_project, chat_id, uid, ref, cents)
+    elif action == 'offer_pok':
+        preview = session.get('offer_price_preview') or {}
+        if (preview.get('nonce') != amounts or preview.get('chat') != chat_id
+                or preview.get('ref') != ref or time.time() > preview.get('until', 0)):
+            tg(chat_id, "⚠️ Cet aperçu n’est plus actif. Confirmez uniquement le dernier aperçu des montants.")
         else:
-            tg(chat_id, "❌ Montant invalide. Rouvrez la fiche de l’offre.")
+            session.pop('offer_price_preview', None)
+            save_user_data()
+            executor.submit(do_create_project, chat_id, uid, ref, preview['agreed_cents'], preview['quoted_cents'])
     else:
-        raw = re.sub(r'\s', '', message['text'])
         try:
-            if not re.fullmatch(r'[0-9]{1,13}(?:[.,][0-9]{1,2})?\$?', raw):
-                raise ValueError('Entrez un montant comme 6500 ou 6 500,50.')
-            amount = parse_amount(raw)
-            quoted, discount = _offer_discount_amounts(record.get('data') or {}, amount)
+            if action == 'offer_same':
+                amount = _quoted_offer_price(data)
+            else:
+                raw = re.sub(r'\s', '', text)
+                if not re.fullmatch(r'[0-9]{1,13}(?:[.,][0-9]{1,2})?\$?', raw):
+                    raise ValueError('Entrez uniquement le montant, par exemple 1000 ou 1 000,50.')
+                entered = parse_amount(raw)
+                if entered <= 0:
+                    raise ValueError('Le montant doit être supérieur à zéro.')
+                amount = _quoted_offer_price(data) - entered if mode == 'RABAIS' else entered
+            _offer_conversion_price_preview(chat_id, uid, ref, data, amount)
         except ValueError as exc:
-            tg(chat_id, f"❌ {exc}\nRépondez de nouveau au message de saisie.")
-            return True
-        tg(chat_id,
-           f"📁 {ref}\n\nMontant proposé : {quoted:,.2f} $\n"
-           f"Rabais : {discount:,.2f} $\nMontant convenu avant taxes : {amount:,.2f} $",
-           [[{'text': '✅ Créer le projet avec ce montant',
-              'callback_data': f'offer_rabais_apply:{ref}:{int(amount * 100)}'}],
-            [{'text': '✏️ Modifier le montant', 'callback_data': f'offer_rabais:{ref}'}],
-            [{'text': '⬅️ Retour', 'callback_data': f'offer_pick:{ref}'}]])
+            tg(chat_id, f"❌ {exc}\nCorrigez le montant ou revenez à la fiche de l’offre.")
     return True
 
 
@@ -1589,7 +1665,7 @@ def upsert_ods_list_workbook(workbook, data, status='In process', accepted_at=No
             highest_no = max(highest_no, int(number or 0))
         except (TypeError, ValueError):
             pass
-        if reference and reference in description.upper():
+        if reference and ods_identifier(description) == reference.upper():
             target_row = row
             break
 
@@ -1632,7 +1708,43 @@ def upsert_ods_list_workbook(workbook, data, status='In process', accepted_at=No
     return target_row
 
 
-def sync_ods_list(data, status='In process', accepted_at=None):
+def _existing_register_acceptance(workbook, data):
+    """A retry may recover a missing acceptance, not overwrite a confirmed fee."""
+    ref = ods_identifier(data.get('odsNum'))
+    linked = str(data.get('project_folder') or '').strip().upper()
+    if not ref:
+        raise ValueError("Numéro d’offre introuvable pour la vérification du registre.")
+    sheet_name = f"data 20{ref[3:5]}"
+    if sheet_name not in workbook.sheetnames:
+        return None
+    sheet = workbook[sheet_name]
+    headers = {str(cell.value or '').strip().casefold(): cell.column for cell in sheet[1]}
+    if not {'description', 'status', 'accepted price'} <= headers.keys():
+        return None
+    matches = []
+    for index in range(2, sheet.max_row + 1):
+        if ods_identifier(sheet.cell(index, headers['description']).value) != ref:
+            continue
+        status = str(sheet.cell(index, headers['status']).value or '').strip().casefold()
+        if status != 'accept':
+            continue
+        project_col = headers.get('project code')
+        project = str(sheet.cell(index, project_col).value or '').strip().upper() if project_col else ''
+        match = re.match(r'^P\\d{2}-\\d{3}(?:-[A-Z]{2,5})?(?=-|$)', linked)
+        identities = {linked}
+        if match:
+            identities.update({match.group(), match.group()[:7]})
+        if not linked or project not in identities or not project:
+            raise ValueError("Le projet accepté ne correspond pas à l’offre dans List.xlsx.")
+        if money(sheet.cell(index, headers['accepted price']).value or 0) <= 0:
+            raise ValueError("Le registre contient un prix accepté invalide. Vérifiez List.xlsx.")
+        matches.append(index)
+    if len(matches) > 1:
+        raise ValueError("Le registre contient plusieurs lignes acceptées pour cette offre.")
+    return next(iter(matches), None)
+
+
+def sync_ods_list(data, status='In process', accepted_at=None, *, preserve_acceptance=False):
     """Safely synchronize an ODS status with OneDrive List.xlsx."""
     with ods_list_lock:
         config = microsoft_email_config()
@@ -1642,6 +1754,12 @@ def sync_ods_list(data, status='In process', accepted_at=None):
             # Re-read after a lock clears so another editor's changes survive.
             content = download_onedrive_path(token, sender, ODS_LIST_PATH)
             workbook = openpyxl.load_workbook(io.BytesIO(content))
+            if preserve_acceptance and status == 'Accept':
+                existing = _existing_register_acceptance(workbook, data)
+                if existing is not None:
+                    workbook.close()
+                    logger.info('Preserved existing accepted price for %s', offer_reference(data))
+                    return existing
             row = upsert_ods_list_workbook(workbook, data, status, accepted_at)
             output = io.BytesIO()
             workbook.save(output)
@@ -1720,7 +1838,10 @@ def reconcile_recent_ods_list():
         status = (record.get('list_sync_status') if record.get('list_sync_pending')
                   else record.get('status')) or 'In process'
         try:
-            sync_ods_list(record['data'], status)
+            if status == 'Accept':
+                sync_ods_list(record['data'], status, preserve_acceptance=True)
+            else:
+                sync_ods_list(record['data'], status)
         except Exception:
             set_ods_list_sync_state(uid, ref, status, True)
             logger.exception('Pending ODS List synchronization failed for %s', ref)
@@ -1739,7 +1860,10 @@ def retry_ods_list(chat_id, uid, ref):
         return
     status = record.get('status') or 'In process'
     try:
-        sync_ods_list(data, status)
+        if status == 'Accept':
+            sync_ods_list(data, status, preserve_acceptance=True)
+        else:
+            sync_ods_list(data, status)
     except Exception as exc:
         set_ods_list_sync_state(uid, ref, status, True)
         logger.exception('ODS List manual retry failed for %s', ref)
@@ -1939,6 +2063,10 @@ def create_project_from_ods(data):
             raise RuntimeError(f"PDF original de l'offre introuvable : {source_pdf}")
         excel_bytes = download_onedrive_path(token, sender, f"{source_root}/{source_xlsx}")
         pdf_bytes = download_onedrive_path(token, sender, f"{source_root}/{source_pdf}")
+        if data.get('quoted_price') is not None and _quoted_offer_price(data) != money(data['price']):
+            from offer_price_archival import revise_archived_offer
+            pdf_bytes, excel_bytes = revise_archived_offer(
+                pdf_bytes, excel_bytes, base_name, _quoted_offer_price(data), money(data['price']))
     else:
         pdf = generate_pdf(data)
         pdf.seek(0)
@@ -2353,11 +2481,18 @@ def do_issue_invoice(chat_id, uid):
         invoice_creation_lock.release()
 
 
-def do_create_project(chat_id, uid, offer_ref=None, agreed_cents=None):
+def do_create_project(chat_id, uid, offer_ref=None, agreed_cents=None, expected_quote_cents=None):
     if not project_creation_lock.acquire(blocking=False):
         tg(chat_id, "⏳ Une création de projet est déjà en cours. Réessayez dans un instant.")
         return
     try:
+        if expected_quote_cents is not None:
+            current = offers_history.get(str(uid), {}).get(offer_ref, {})
+            if not current or (not current.get('converted') and
+                               int(_quoted_offer_price(current.get('data') or {}) * 100) != int(expected_quote_cents)):
+                tg(chat_id, "⚠️ Le prix proposé a changé. Vérifiez les montants avant de confirmer.")
+                show_offer_conversion_confirmation(chat_id, uid, offer_ref)
+                return
         return _do_create_project(chat_id, uid, offer_ref, agreed_cents)
     finally:
         project_creation_lock.release()
@@ -2428,6 +2563,7 @@ def _do_create_project(chat_id, uid, offer_ref=None, agreed_cents=None):
         tg(chat_id, "⏳ Création du projet déjà en cours.")
         return
 
+    quoted = amount = None
     if agreed_cents is not None:
         try:
             amount = money(agreed_cents) / 100
@@ -2436,6 +2572,9 @@ def _do_create_project(chat_id, uid, offer_ref=None, agreed_cents=None):
             tg(chat_id, f"❌ {exc}")
             return
 
+    project_data = copy.deepcopy(data)
+    if quoted is not None:
+        project_data.update(quoted_price=float(quoted), price=float(amount))
     data['project_creating'] = True
     if history_record is not None:
         history_record['data'] = history_data_copy(data)
@@ -2445,10 +2584,8 @@ def _do_create_project(chat_id, uid, offer_ref=None, agreed_cents=None):
         save_user_data()
     try:
         tg(chat_id, "⏳ Création du dossier de projet dans OneDrive...")
-        folder_name, web_url = create_project_from_ods(data)
-        if agreed_cents is not None:
-            data['quoted_price'] = float(quoted)
-            data['price'] = float(amount)
+        folder_name, web_url = create_project_from_ods(project_data)
+        data.update(project_data, project_folder=folder_name)
         accepted_at = datetime.now()
         list_sync_error = None
         try:
@@ -2505,6 +2642,10 @@ def _do_create_project(chat_id, uid, offer_ref=None, agreed_cents=None):
             [[{'text': '🧾 Créer la facture initiale', 'callback_data': 'invoice_start'}]],
         )
     except Exception as exc:
+        # Keep the reserved folder for retry, but never save an adjusted
+        # contract as accepted until the project files are successfully made.
+        if project_data.get('project_folder'):
+            data['project_folder'] = project_data['project_folder']
         data['project_creating'] = False
         if history_record is not None:
             history_record['data'] = history_data_copy(data)
@@ -2677,7 +2818,7 @@ def handle_update(data):
             elif cdata.startswith('offer_pick:'):
                 show_offer_conversion_confirmation(chat_id, uid, cdata.split(':', 1)[1])
             elif cdata.startswith('offer_convert:'):
-                executor.submit(do_create_project, chat_id, uid, cdata.split(':', 1)[1])
+                show_offer_conversion_confirmation(chat_id, uid, cdata.split(':', 1)[1])
             elif cdata == 'offer_search':
                 d = user_data.get(uid, {})
                 d['waiting_offer_search'] = True

@@ -189,6 +189,9 @@ def show_invoice_preview_pdf(chat_id, uid, percentage=None, fixed_amount=None):
         data['pending_invoice'] = {
             'percentage': percentage,
             'fixed_amount': fixed_amount,
+            'contract_price': str(values['contract']),
+            'project_folder': data.get('project_folder'),
+            'ods_ref': data.get('odsNum') or data.get('selected_offer_ref'),
         }
         legacy.user_data[uid] = data
         legacy.save_user_data()
