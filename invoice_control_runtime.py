@@ -6,6 +6,7 @@ import urllib.parse
 import openpyxl
 from pypdf import PdfReader
 from offer_identity import reference as ods_reference
+from invoice_engine import is_extra_service_invoice
 import requests
 
 import invoice_preview_runtime as preview
@@ -237,6 +238,8 @@ def project_billed_total(data):
         try:
             content = _download_onedrive_file(token, owner, f'{root}/{name}')
             text = _pdf_text(content)
+            if is_extra_service_invoice(text):
+                continue
             normalized = re.sub(r'\s+', '', text).upper()
             if re.sub(r'\s+', '', token_key).upper() not in normalized:
                 continue

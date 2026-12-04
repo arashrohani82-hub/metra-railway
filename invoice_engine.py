@@ -22,6 +22,12 @@ from reportlab.graphics.shapes import Drawing, Image as DrawingImage, Rect, Stri
 
 GST_RATE = 0.05
 QST_RATE = 0.09975
+EXTRA_SERVICE_MARKER = "Service hors mandat"
+
+
+def is_extra_service_invoice(text):
+    return any(re.sub(r"\s+", " ", line).strip().casefold() == EXTRA_SERVICE_MARKER.casefold()
+               for line in (text or "").splitlines())
 
 
 def invoice_number_from_filename(filename, year=None):
@@ -163,7 +169,8 @@ def _invoice_description(data, values):
             f"{values['contract']:,.2f} $</b>"
         )
     else:
-        billing = "<b>Facturation : montant fixe</b>"
+        label = EXTRA_SERVICE_MARKER if data.get("extra_service") else "Facturation : montant fixe"
+        billing = f"<b>{label}</b>"
     return billing + "<br/><br/>" + scope
 
 
@@ -212,9 +219,12 @@ def generate_invoice_pdf(data, invoice_number, percentage=None, fixed_amount=Non
         '<font color="#1155cc"><u>www.metrastructure.ca</u></font>',
         normal,
     )
+    preview_only = invoice_number is None
+    document_title = "APERÇU · NON ÉMIS" if preview_only else "FACTURE"
+    shown_number = "Non attribué" if preview_only else f"{int(invoice_number):03d}"
     invoice_meta = Table([
-        [Paragraph("<b>FACTURE</b>", title)],
-        [Paragraph(f"<b>N° facture:</b>&nbsp;&nbsp;&nbsp; {int(invoice_number):03d}", right)],
+        [Paragraph(f"<b>{document_title}</b>", title)],
+        [Paragraph(f"<b>N° facture:</b>&nbsp;&nbsp;&nbsp; {shown_number}", right)],
         [Paragraph(f"<b>Date:</b>&nbsp;&nbsp;&nbsp; {invoice_date.isoformat()}", right)],
         [Paragraph("<b>Page:</b>&nbsp;&nbsp;&nbsp; 1", right)],
     ], colWidths=[5.1 * cm])

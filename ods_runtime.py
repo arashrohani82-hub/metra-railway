@@ -775,13 +775,16 @@ def show_onedrive_projects_for_invoice(chat_id, uid, only_outstanding=True):
             text += f"\n⚠️ {missing_contract} projet(s) hors total : montant du contrat à confirmer."
     else:
         text = "🧾 Nouvelle facture — tous les projets"
+    from standalone_invoice_runtime import entry_button
     if only_outstanding:
         rows.append([{"text": "🧾 Nouvelle facture / tous les projets",
-                      "callback_data": "od_invoice_project:all"}])
+                      "callback_data": "od_invoice_project:all"}, entry_button()])
         if not projects:
             text += "\n\nAucun projet non soldé dans le suivi."
-    elif not projects:
-        text += "\nAucun projet trouvé dans OneDrive / Projects."
+    else:
+        rows.append([entry_button()])
+        if not projects:
+            text += "\nAucun projet trouvé dans OneDrive / Projects."
     if len(projects) > 30:
         text += "\n(30 projets les plus récents sont affichés.)"
     legacy.tg(chat_id, text, rows)

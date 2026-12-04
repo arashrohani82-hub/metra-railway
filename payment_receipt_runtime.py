@@ -57,6 +57,10 @@ def project_received_fractions(contracts):
                     token = token or legacy.graph_access_token()
                     pdf = legacy.download_onedrive_path(token, legacy.INVOICE_DRIVE_OWNER, path)
                     text = control._pdf_text(pdf)
+                    if control.is_extra_service_invoice(text):
+                        with LOCK:
+                            INVOICE_NET_CACHE[cache_key] = Decimal(0)
+                        continue
                     if code not in re.sub(r'\s+', '', text).upper():
                         raise ValueError('Projet de la facture différent du reçu')
                     match = re.search(r'Sous[- ]total\s*:\s*\$?\s*([\d ,]+[.,]\d{2})', text, re.I)
@@ -165,6 +169,8 @@ def open_project_invoices(project_folder):
             continue
         details = invoice_details(text, filename)
         details['path'] = path
+        if control.is_extra_service_invoice(text):
+            details['extra_service'] = True
         _, balance = payment_balance(details, invoice_records(details, records))
         if balance <= 0:
             continue

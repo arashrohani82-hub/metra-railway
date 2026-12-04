@@ -18,7 +18,7 @@ legacy.INVOICE_FOLDER = (
 _original_next_invoice_number = legacy.next_invoice_number
 
 
-def financial_invoice_items(max_depth=2):
+def financial_invoice_items(max_depth=2, *, strict=False):
     """Collect invoice files from the configured invoice archive folder."""
     token = legacy.graph_access_token()
     owner = legacy.INVOICE_DRIVE_OWNER
@@ -35,6 +35,8 @@ def financial_invoice_items(max_depth=2):
         try:
             children = legacy.list_onedrive_children(token, owner, path)
         except Exception as exc:
+            if strict:
+                raise
             logger.warning("Unable to scan invoice folder %s: %s", path, exc)
             continue
         for item in children:

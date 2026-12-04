@@ -51,7 +51,8 @@ def show_projects(chat_id, state, page):
 
 def show_invoices(chat_id, state, index):
     folder = state["projects"][index]["name"]
-    invoices = receipts.open_project_invoices(folder)
+    # Standalone invoices are archived internally, not sent by the bot.
+    invoices = [item for item in receipts.open_project_invoices(folder) if not item.get('extra_service')]
     key = secrets.token_hex(6)
     state.update(folder=folder, invoices=invoices, invoice_key=key)
     state.pop("stage_key", None)

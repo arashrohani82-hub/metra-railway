@@ -187,6 +187,7 @@ import proposal_language  # noqa: E402
 proposal_language.install(ods_app, department_patch)
 import loi16_runtime  # noqa: E402
 loi16_runtime.install(ods_app, department_patch)
+import standalone_invoice_runtime
 _french_department_dispatch = department_dispatch
 
 
@@ -197,6 +198,8 @@ def department_dispatch(update):
     if marketing_runtime.handle(update or {}):
         return
     def dispatch_selected(value):
+        if standalone_invoice_runtime.handle(value):
+            return
         if ods_app.handle_offer_discount(value):
             return
         if loi16_runtime.handle(value):
