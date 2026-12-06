@@ -831,16 +831,23 @@ def select_onedrive_project(chat_id, uid, choice_id):
             legacy.tg(chat_id, f"📁 {choice['folder']}\n\nQuel type d’opération?", [
                 [{"text": "💵 Espèces · comptabilité", "callback_data": f"od_invoice_project:cash:{key}"}],
                 [{"text": "🧾 Facture", "callback_data": f"od_invoice_project:invoice:{key}"}],
+                [{"text": "💳 Enregistrer un paiement / reçu", "callback_data": f"od_invoice_project:payment:{key}"}],
             ])
             return
     else:
         choice = session.get("invoice_project_mode") or {}
-        if choice.get("key") == selection_key and mode in ("cash", "invoice"):
+        if choice.get("key") == selection_key and mode in ("cash", "invoice", "payment"):
             session.pop("invoice_project_mode", None)
             legacy.save_user_data()
             if mode == "cash":
                 from payment_receipt_runtime import show_project_cash
                 show_project_cash(chat_id, uid, choice["folder"], choice.get("client"))
+            elif mode == "payment":
+                from payment_receipt_runtime import show_invoices
+                session["project_folder"] = choice["folder"]
+                legacy.user_data[uid] = session
+                legacy.save_user_data()
+                show_invoices(chat_id, uid)
             else:
                 open_project_invoice(chat_id, uid, choice)
             return
