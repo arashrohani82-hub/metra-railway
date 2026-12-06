@@ -269,11 +269,12 @@ def show_confirmation(chat_id, uid):
               f"Date : {pending['date']}\nMode : {pending['method']}\n"
               f"{invoice_summary}\nConfirmez uniquement après réception effective des fonds. {note}", [
               [{'text': action, 'callback_data': 'pay_confirm:'+key}],
+              *([[{'text': '✅ Enregistrer sans nouveau reçu', 'callback_data': 'pay_record:'+key}]] if invoice and not accounting_only else []),
               [{'text':'📅 Modifier la date','callback_data':'pay_date'}],
               [{'text':'❌ Annuler','callback_data':'pay_cancel'}]])
 
 
-def issue_receipt(chat_id, uid, key):
+def issue_receipt(chat_id, uid, key, record_only=False):
     with LOCK:
         records = ledger()
         data = legacy.user_data.get(uid,{})
@@ -291,7 +292,7 @@ def issue_receipt(chat_id, uid, key):
                 ):
                     raise ValueError('Le solde de la facture a changé. Ouvrez de nouveau Réception d’un paiement.')
                 client = confirmed_project_client(pending['project_folder']) or pending['invoice']['client']
-                record = {**pending, 'uid':uid, 'client': client, 'accounting_only': pending['method'] == CASH,
+                record = {**pending, 'uid':uid, 'client': client, 'accounting_only': pending['method'] == CASH or record_only,
                           'received':str(received), 'amount':str(applied),
                           'credit':str(credit), 'cumulative':str(paid+applied), 'remaining':str(balance-applied),
                           'id':f"REC{today().year % 100:02d}-{pending['invoice']['number']}-{key[:12].upper()}",
@@ -338,7 +339,7 @@ def issue_receipt(chat_id, uid, key):
                       f"Total en espèces sans facture : {total:.2f} $\nRéférence : {record['id']}")
             return
         if accounting_only:
-            legacy.tg(chat_id, f"✅ Paiement en espèces enregistré en comptabilité.\n"
+            legacy.tg(chat_id, f"✅ Paiement enregistré en comptabilité, sans nouveau reçu.\n"
                       f"Client : {record['client']}\n"
                       f"Montant reçu : {money(record['received']):.2f} $\n"
                       + credit_summary(money(record['amount']), money(record['credit']))
@@ -444,6 +445,8 @@ def handle_update(update):
             show_amount(chat_id,uid,selection['invoice'],selection['project_folder'])
         elif action.startswith('pay_confirm:'):
             issue_receipt(chat_id,uid,action.split(':',1)[1])
+        elif action.startswith('pay_record:'):
+            issue_receipt(chat_id,uid,action.split(':',1)[1],record_only=True)
         elif action.startswith('pay_email:'):
             send_receipt(chat_id,uid,action.split(':',1)[1])
         else:
