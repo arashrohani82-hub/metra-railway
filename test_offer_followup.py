@@ -1,7 +1,7 @@
 import tempfile
 from datetime import date
 
-from offer_followup import FollowupStore, build_followup_email, followup_stage, mark_followed, recommended_followup_day
+from offer_followup import FollowupStore, build_followup_email, followup_health, followup_stage, mark_followed, recommended_followup_day
 
 
 def test_followup_stages_are_monthly():
@@ -18,6 +18,18 @@ def test_mark_followed_only_records_the_manual_action():
     assert state["last_followup_at"] == "2026-08-30"
     assert state["followup_count"] == 1
     assert "next_followup_on" not in state
+
+
+def test_followup_health_reflects_last_contact_and_count():
+    sent = "2026-12-01"
+    assert followup_health(sent, {}, date(2026, 12, 2))["icon"] == "🟦"
+    assert followup_health(sent, {}, date(2026, 12, 4))["icon"] == "🟨"
+    assert followup_health(sent, {}, date(2026, 12, 7))["icon"] == "🟧"
+    assert followup_health(sent, {}, date(2026, 12, 11))["icon"] == "🟥"
+    contacted = {"followup_count": 2, "last_followup_at": "2026-12-11"}
+    health = followup_health(sent, contacted, date(2026, 12, 12))
+    assert (health["icon"], health["count"]) == ("🟩", 2)
+    assert followup_health(sent, contacted, date(2026, 12, 17))["icon"] == "🟨"
 
 
 def test_followup_store_persists_count():

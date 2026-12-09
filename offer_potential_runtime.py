@@ -166,8 +166,10 @@ def show_open_offers_priority(chat_id, uid, month_key, notice=""):
     rows = []
     for score, level, offer in ranked[:40]:
         stage = followup.followup_stage(offer["date"], today)
+        health = followup.followup_health(offer["date"], states.get(offer["reference"], {}), today)
         icon = LEVELS[level][0]
-        label = f"{icon} {score} · {stage['days']}j · {offer['reference']} · {offer['contact'] or 'Client'}"
+        label = (f"{health['icon']} {offer['reference']} · ↻{health['count']} · "
+                 f"{icon}{score} · {stage['days']}j · {offer['contact'] or 'Client'}")
         rows.append([{"text": label[:62], "callback_data": f"of_pick:{offer['reference']}"}])
 
     session["offer_followup_month"] = month_key
@@ -178,7 +180,8 @@ def show_open_offers_priority(chat_id, uid, month_key, notice=""):
     legacy.tg(
         chat_id,
         prefix + f"🎯 Offres du mois {month_key} — classées par potentiel\n\n"
-        "🔥 priorité haute · 🟡 moyenne · ⚪ basse\n"
+        "Suivi : 🟦 nouveau · 🟩 à jour · 🟨 à faire · 🟧 en retard · 🟥 critique\n"
+        "Potentiel : 🔥 élevé · 🟡 moyen · ⚪ faible · ↻ nombre de relances\n"
         f"{len(offers)} offre(s).",
         rows,
     )

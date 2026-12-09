@@ -1,7 +1,7 @@
 import json
 import os
 import threading
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 
 OPEN_STATUSES = {"In process", "Hold"}
@@ -101,6 +101,37 @@ def followup_stage(sent_at, today=None):
     if days >= 30:
         return {"days": days, "stage": 1, "label": "Première relance mensuelle (+30 j)", "urgent": False}
     return {"days": days, "stage": 0, "label": "Pas encore à relancer", "urgent": False}
+
+
+def followup_health(sent_at, state=None, today=None):
+    """Show how current the recorded follow-up is, independently of lead potential."""
+    today = today or date.today()
+    sent = parse_date(sent_at)
+    state = state or {}
+    count = max(0, int(state.get("followup_count") or 0))
+    if not sent:
+        return {"icon": "⚪", "label": "Date inconnue", "count": count}
+
+    last = parse_date(state.get("last_followup_at"))
+    if last and last >= sent:
+        elapsed_at_contact = (last - sent).days
+        milestones = (3, 7, 10, 15, 30)
+        next_day = next((day for day in milestones if day > elapsed_at_contact), None)
+        if next_day is None:
+            next_day = ((elapsed_at_contact // 30) + 1) * 30
+    else:
+        next_day = 3
+
+    overdue = (today - (sent + timedelta(days=next_day))).days
+    if not count and overdue < 0:
+        return {"icon": "🟦", "label": "Nouvelle, pas encore due", "count": count}
+    if overdue < 0:
+        return {"icon": "🟩", "label": "Suivi à jour", "count": count}
+    if overdue <= 2:
+        return {"icon": "🟨", "label": "Suivi à faire", "count": count}
+    if overdue <= 6:
+        return {"icon": "🟧", "label": "Suivi en retard", "count": count}
+    return {"icon": "🟥", "label": "Suivi critique", "count": count}
 
 
 def normalized_status(value):

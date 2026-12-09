@@ -15,7 +15,7 @@ from offer_identity import reference as ods_reference, matches as ods_matches
 
 import menu_guard_runtime as guarded
 from offer_followup import (
-    FollowupStore, build_followup_email, followup_stage, is_open_offer,
+    FollowupStore, build_followup_email, followup_health, followup_stage, is_open_offer,
     normalized_status, parse_date, recommended_followup_day,
 )
 
@@ -452,10 +452,12 @@ def show_open_offers(chat_id, uid, month_key, notice=""):
     if not offers:
         return show_offer_months(chat_id, uid, notice)
     rows = []
+    states = STORE.load().get("offers") or {}
     for offer in offers[:40]:
         stage = followup_stage(offer["date"], local_now().date())
-        warning = "🔴 " if stage["days"] >= 60 else "🟠 " if stage["days"] >= 30 else "⚪ "
-        label = f"{warning}{stage['days']}j · {offer['reference']} · {offer['contact'] or 'Client'}"
+        health = followup_health(offer["date"], states.get(offer["reference"], {}), local_now().date())
+        label = (f"{health['icon']} {offer['reference']} · ↻{health['count']} · "
+                 f"{stage['days']}j · {offer['contact'] or 'Client'}")
         rows.append([{"text": label[:62], "callback_data": f"of_pick:{offer['reference']}"}])
     session = _session(uid)
     session["offer_followup_month"] = month_key
@@ -473,6 +475,7 @@ def _selected(uid):
 
 def _offer_text(offer, state):
     stage = followup_stage(offer.get("date"), local_now().date())
+    health = followup_health(offer.get("date"), state, local_now().date())
     sent = offer.get("date")
     sent_text = sent.strftime("%Y-%m-%d") if hasattr(sent, "strftime") else str(sent or "—")[:10]
     last = str(state.get("last_followup_at") or "Jamais")
@@ -488,6 +491,7 @@ def _offer_text(offer, state):
         f"Envoyée : {sent_text} ({stage['days']} jours)\n"
         f"Statut : {offer.get('status')}\n"
         f"Âge de l’offre : {stage['days']} jour(s)\n"
+        f"État du suivi : {health['icon']} {health['label']}\n"
         f"Relances enregistrées : {state.get('followup_count', 0)}\n"
         f"Dernière relance : {last}\n"
         f"Depuis la dernière relance : {since_last}"
