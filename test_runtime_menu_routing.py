@@ -276,3 +276,26 @@ def test_search_shortcut_pins_once():
         assert post.call_count == 2
         assert post.call_args_list[0].kwargs['json']['reply_markup']['inline_keyboard'][0][0][
             'switch_inline_query_current_chat'] == ''
+
+
+def test_inline_setup_subscribes_existing_webhook_to_queries():
+    import project_search_runtime as search
+    from unittest.mock import Mock
+
+    previous = {'ok': True, 'result': {'url': 'https://example.com/webhook/telegram',
+                                      'allowed_updates': ['message', 'callback_query']}}
+    current = {'ok': True, 'result': {'url': previous['result']['url'],
+                                     'allowed_updates': ['message', 'callback_query', 'inline_query']}}
+    with patch.object(app, 'BOT_TOKEN', 'test-token'), \
+         patch.object(app, 'WEBHOOK_SECRET', 'test-secret'), \
+         patch.object(app, 'ALLOWED_USERS', set()), \
+         patch.object(app.req, 'get', side_effect=[Mock(json=lambda: previous),
+                                                   Mock(json=lambda: current)]), \
+         patch.object(app.req, 'post', return_value=Mock(json=lambda: {'ok': True})) as post, \
+         patch.object(search, 'cached_records'):
+        search._configure_inline()
+    webhook_calls = [call.kwargs['json'] for call in post.call_args_list
+                     if call.args[0].endswith('/setWebhook')]
+    assert webhook_calls == [{'url': previous['result']['url'],
+                              'allowed_updates': ['message', 'callback_query', 'inline_query'],
+                              'drop_pending_updates': False, 'secret_token': 'test-secret'}]

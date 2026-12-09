@@ -50,6 +50,26 @@ def _configure_inline():
             'supports_inline_queries': True,
             'inline_query_placeholder': 'Nom du client ou numéro ODS, P, FAC',
         }, timeout=15).json()
+        webhook = legacy.req.get(f'{api}/getWebhookInfo', timeout=15).json()
+        current = webhook.get('result') or {}
+        if not webhook.get('ok') or not current.get('url'):
+            legacy.logger.warning('Telegram inline search webhook could not be inspected')
+            return
+        updates = list(current.get('allowed_updates') or ['message', 'callback_query'])
+        if 'inline_query' not in updates:
+            payload = {'url': current['url'], 'allowed_updates': [*updates, 'inline_query'],
+                       'drop_pending_updates': False}
+            if legacy.WEBHOOK_SECRET:
+                payload['secret_token'] = legacy.WEBHOOK_SECRET
+            changed = legacy.req.post(f'{api}/setWebhook', json=payload, timeout=15).json()
+            if not changed.get('ok'):
+                legacy.logger.warning('Telegram inline search webhook rejected: %s', changed.get('description'))
+                return
+            legacy.logger.info('Telegram webhook now receives inline queries')
+        verified = legacy.req.get(f'{api}/getWebhookInfo', timeout=15).json()
+        if 'inline_query' not in (verified.get('result') or {}).get('allowed_updates', []):
+            legacy.logger.warning('Telegram webhook still excludes inline queries')
+            return
         legacy.req.post(f'{api}/setMyCommands', json={'commands': [
             {'command': 'search', 'description': 'Rechercher offres, projets et factures'},
             {'command': 'start', 'description': 'Démarrer et afficher le menu'},
