@@ -498,6 +498,22 @@ def tg(chat_id, text, keyboard=None, reply_markup=None):
                 r2.status_code, chat_id, attempt + 1,
             )
             if r2.status_code == 200:
+                buttons = (payload.get('reply_markup') or {}).get('inline_keyboard') or []
+                actions = [str(button.get('callback_data') or '')
+                           for row in buttons for button in row]
+                offer_action = next((action for action in actions
+                                     if action.startswith('offer_pick:')), '')
+                if offer_action and any(action.startswith('ods_status:') for action in actions):
+                    try:
+                        message_id = r2.json()['result']['message_id']
+                        ref = offer_action.split(':', 1)[1]
+                        record = offers_history.get(str(chat_id), {}).get(ref)
+                        if record and isinstance(message_id, int):
+                            record['origin_message_id'] = message_id
+                            record['origin_chat_id'] = chat_id
+                            save_offers_history()
+                    except (KeyError, TypeError, ValueError):
+                        logger.warning('Telegram did not return the offer status message ID')
                 return True
 
             logger.error(f"tg response: {r2.text[:200]}")
@@ -572,6 +588,8 @@ def record_sent_offer(uid, data):
         'list_sync_status': existing.get('list_sync_status') or (
             'Accept' if data.get('project_created') else 'In process'
         ),
+        'origin_message_id': existing.get('origin_message_id'),
+        'origin_chat_id': existing.get('origin_chat_id'),
     }
     save_offers_history()
     return ref

@@ -206,6 +206,10 @@ def load_records():
         if item['kind'] == 'invoice':
             number = projects._project_number(item.get('project'))
             item['client'] = clients.get(number) or invoice_clients.get(item['name']) or ''
+    linked_projects = {item['reference']: item for item in records if item['kind'] == 'project'}
+    for item in records:
+        if item['kind'] == 'offer':
+            item['linked_project'] = linked_projects.get(projects._project_number(item.get('project')))
     return records, incomplete
 
 
@@ -259,6 +263,13 @@ def show_item(chat_id, uid, send, item, key, index):
         en = (f'📄 Proposal {reference}\nClient: {item.get("client") or "—"}\n'
               f'Status: {item.get("status") or "—"}\nDescription: {item["name"]}')
         rows = [[{'text': '📄 Recevoir le PDF ici', 'callback_data': f'{PREFIX}{key}:file:{index}'}]] if item.get('path') else []
+        linked = item.get('linked_project')
+        if linked:
+            fr += f'\nProjet associé : {linked["reference"]}'
+            en += f'\nLinked project: {linked["reference"]}'
+            rows.append([{'text': '📁 Ouvrir le projet', 'callback_data': f'{PREFIX}{key}:linked:{index}'}])
+        elif not projects._project_number(item.get('project')):
+            rows.append([{'text': '✅ Convertir en projet', 'callback_data': f'{PREFIX}{key}:convert:{index}'}])
         if item.get('status', '').casefold() not in ('accept', 'accepted', 'refused', 'closed'):
             rows.append([{'text': '📬 Suivi de l’offre', 'callback_data': f'{PREFIX}{key}:followup:{index}'}])
     else:
@@ -266,7 +277,9 @@ def show_item(chat_id, uid, send, item, key, index):
         en = f'🧾 Invoice {reference}\nClient: {item.get("client") or "—"}\nFile: {item["name"]}'
         rows = [[{'text': '🧾 Recevoir le PDF ici', 'callback_data': f'{PREFIX}{key}:file:{index}'}]]
     rows.append([back])
-    send(fr, en, rows)
+    history = legacy.offers_history.get(uid, {}).get(reference) or {}
+    message_id = history.get('origin_message_id') if history.get('origin_chat_id') == chat_id else None
+    send(fr, en, rows, reply_to=message_id if kind == 'offer' else None)
 
 
 def handle_choice(chat_id, uid, send, callback):
@@ -303,14 +316,25 @@ def handle_choice(chat_id, uid, send, callback):
             legacy.logger.exception('Search result PDF download failed')
             send('Impossible de récupérer ce PDF. Réessayez plus tard.',
                  'Unable to retrieve this PDF. Try again later.')
-    elif action == 'project' and item['kind'] == 'project':
+    elif action in ('project', 'linked') and (item['kind'] == 'project' or item.get('linked_project')):
+        chosen = item if item['kind'] == 'project' else item['linked_project']
         session = legacy.user_data.setdefault(uid, {})
         choice_id = secrets.token_hex(6)
         session.setdefault('invoice_project_choices', {})[choice_id] = {
-            'folder': item['name'], 'web_url': item.get('url') or '',
-            'client': item.get('client') or ''}
+            'folder': chosen['name'], 'web_url': chosen.get('url') or '',
+            'client': chosen.get('client') or ''}
         legacy.save_user_data()
         projects.select_onedrive_project(chat_id, uid, choice_id)
+    elif action == 'convert' and item['kind'] == 'offer':
+        if projects._project_number(item.get('project')):
+            send('Cette offre porte déjà un numéro de projet. Recherchez ce numéro pour ouvrir le projet.',
+                 'This proposal already has a project number. Search that number to open the project.')
+            return
+        import offer_followup_runtime as followup
+        send(f'🔎 Récupération de l’offre {item["reference"]}…',
+             f'🔎 Retrieving proposal {item["reference"]}…')
+        legacy.executor.submit(followup._confirm_conversion_from_followup, chat_id, uid,
+                               {'reference': item['reference']})
     elif action == 'followup' and item['kind'] == 'offer':
         try:
             import offer_followup_runtime as followup
@@ -345,10 +369,24 @@ def handle(update):
     prefs = proposal_language.PREFERENCES.get(uid, {})
     english = prefs.get('language', legacy.user_data.get(uid, {}).get('language')) == 'en'
 
-    def send(fr, en, buttons=None):
+    def send(fr, en, buttons=None, reply_to=None):
         token = proposal_language.LANGUAGE.set('fr')
         try:
-            return legacy.tg(chat_id, en if english else fr, buttons)
+            body = en if english else fr
+            if isinstance(reply_to, int) and reply_to > 0:
+                try:
+                    response = legacy.req.post(
+                        f'https://api.telegram.org/bot{legacy.BOT_TOKEN}/sendMessage',
+                        json={'chat_id': chat_id, 'text': body,
+                              'reply_markup': {'inline_keyboard': buttons or []},
+                              'reply_parameters': {'message_id': reply_to,
+                                                   'allow_sending_without_reply': True}},
+                        timeout=15)
+                    if response.status_code == 200:
+                        return True
+                except Exception:
+                    legacy.logger.exception('Unable to quote original offer message')
+            return legacy.tg(chat_id, body, buttons)
         finally:
             proposal_language.LANGUAGE.reset(token)
 

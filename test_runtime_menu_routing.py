@@ -158,3 +158,73 @@ def test_global_search_reads_historic_offer_and_invoice_archives():
     assert incomplete
     assert {record['kind'] for record in search.find_records(records, "emilie")} == {"project", "offer", "invoice"}
     assert search.find_records(records, "FAC25-007")[0]["url"] == "https://example.com/invoice"
+
+
+def test_search_can_convert_an_accepted_offer_without_a_project():
+    import project_search_runtime as search
+
+    user_id = 987654327
+    offer = {"kind": "offer", "reference": "ODS26-125-STR-TMN", "name": "Inspection",
+             "client": "Eliot Ngwa", "status": "Accept", "project": ""}
+    with patch.object(app, 'ALLOWED_USERS', {user_id}), \
+         patch.dict(app.user_data, {str(user_id): {}}, clear=False), \
+         patch.object(app, 'tg', return_value=True) as tg, \
+         patch.object(app.req, 'post'), \
+         patch.object(app.executor, 'submit') as submit, \
+         patch.object(search, 'load_records', return_value=([offer], False)):
+        runtime.department_dispatch({'message': {'from': {'id': user_id}, 'chat': {'id': user_id},
+                                                 'text': '/rechercher ODS26-125'}})
+        key = app.user_data[str(user_id)]['global_search']['key']
+
+        def click(action):
+            runtime.department_dispatch({'callback_query': {'id': 'choice',
+                'data': f'{search.PREFIX}{key}:{action}:0', 'from': {'id': user_id},
+                'message': {'chat': {'id': user_id}}}})
+
+        click('open')
+        assert any('Convertir en projet' in button['text'] for row in tg.call_args.args[2]
+                   for button in row)
+        click('convert')
+        assert submit.call_args.args[1:3] == (user_id, str(user_id))
+        assert submit.call_args.args[3] == {'reference': offer['reference']}
+
+
+def test_offer_status_message_is_recorded_for_telegram_reply_jump():
+    from unittest.mock import Mock
+
+    ref = 'ODS26-222-STR-ABC'
+    chat_id = 987654328
+    with patch.dict(app.offers_history, {str(chat_id): {ref: {'data': {'odsNum': ref}}}}), \
+         patch.object(app.req, 'post', return_value=Mock(status_code=200,
+                                                         json=lambda: {'result': {'message_id': 901}})), \
+         patch.object(app, 'save_offers_history'):
+        buttons = [[{'text': 'Convertir', 'callback_data': f'offer_pick:{ref}'}],
+                   [{'text': 'Hold', 'callback_data': 'ods_status:Hold'}]]
+        assert app.tg(chat_id, 'Mettre à jour le statut', buttons)
+        record = app.offers_history[str(chat_id)][ref]
+        assert (record['origin_chat_id'], record['origin_message_id']) == (chat_id, 901)
+
+
+def test_search_result_quotes_original_status_message_when_available():
+    from unittest.mock import Mock
+    import project_search_runtime as search
+
+    ref = 'ODS26-222-STR-ABC'
+    chat_id = 987654329
+    uid = str(chat_id)
+    item = {'kind': 'offer', 'reference': ref, 'name': ref, 'client': 'Client',
+            'project': '', 'status': 'In process'}
+    selection = {'key': 'abcd1234', 'query': ref, 'total': 1,
+                 'matches': [item], 'incomplete': False}
+    history = {ref: {'origin_chat_id': chat_id, 'origin_message_id': 901}}
+    with patch.object(app, 'ALLOWED_USERS', {chat_id}), \
+         patch.dict(app.user_data, {uid: {'global_search': selection}}), \
+         patch.dict(app.offers_history, {uid: history}), \
+         patch.object(app.req, 'post', return_value=Mock(status_code=200)) as post:
+        search.handle({'callback_query': {'id': 'callback', 'from': {'id': chat_id},
+                      'message': {'chat': {'id': chat_id}},
+                      'data': f'{search.PREFIX}abcd1234:open:0'}})
+    sent = [call.kwargs['json'] for call in post.call_args_list if '/sendMessage' in call.args[0]]
+    assert sent[0]['reply_parameters']['message_id'] == 901
+    assert any('convert:0' in button['callback_data'] for row in sent[0]['reply_markup']['inline_keyboard']
+               for button in row)
