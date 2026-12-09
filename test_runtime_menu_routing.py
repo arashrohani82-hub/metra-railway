@@ -71,17 +71,17 @@ def test_menu_refresh_includes_review_button():
 
 
 
-def test_project_search_uses_client_or_number_and_preserves_draft():
+def test_global_search_finds_client_offer_invoice_and_preserves_draft():
     import project_search_runtime as search
 
     user_id = 987654326
     uid = str(user_id)
     draft = {"waiting_field": "special_note", "department": "CIV"}
-    item = {
-        "name": "P26-059-PHH-Agrandissement",
-        "client_name": "Émilie Roy",
-        "webUrl": "https://metrastructure-my.sharepoint.com/example",
-    }
+    records = [
+        {"kind": "offer", "reference": "ODS26-119-CIV-QLQ", "name": "ODS26-119-CIV-QLQ - Drainage", "client": "Émilie Roy", "project": "P26-059-PHH", "url": "https://example.com/offer"},
+        {"kind": "project", "reference": "P26-059", "name": "P26-059-PHH-Agrandissement", "client": "Émilie Roy", "url": "https://example.com/project"},
+        {"kind": "invoice", "reference": "FAC26-113", "name": "FAC26-113_P26-059-PHH.pdf", "client": "Émilie Roy", "project": "P26-059-PHH", "url": "https://example.com/invoice"},
+    ]
 
     def message(text):
         return {"message": {"from": {"id": user_id}, "chat": {"id": user_id}, "text": text}}
@@ -89,32 +89,52 @@ def test_project_search_uses_client_or_number_and_preserves_draft():
     with patch.object(app, "ALLOWED_USERS", {user_id}), \
          patch.dict(app.user_data, {uid: draft.copy()}), \
          patch.object(app, "tg", return_value=True) as tg, \
-         patch.object(search, "load_projects", return_value=([item], False)):
+         patch.object(search, "load_records", return_value=(records, False)):
         runtime.department_dispatch(message(search.BUTTON))
         assert app.main_menu()["keyboard"][0] == [{"text": search.BUTTON}]
         runtime.department_dispatch(message("emilie"))
-        assert tg.call_args.args[2][0][0]["url"] == item["webUrl"]
-        runtime.department_dispatch(message("/rechercher p26 059"))
-        assert "P26-059-PHH" in tg.call_args.args[1]
+        assert len(tg.call_args.args[2]) == 3
+        runtime.department_dispatch(message("/rechercher fac26-113"))
+        assert tg.call_args.args[2][0][0]["url"] == "https://example.com/invoice"
+        runtime.department_dispatch(message("/rechercher ods26-119"))
+        assert tg.call_args.args[2][0][0]["url"] == "https://example.com/offer"
         assert app.user_data[uid] == draft
 
 
-def test_project_search_checks_older_years_and_keeps_available_results():
+def test_global_search_reads_historic_offer_and_invoice_archives():
+    import io
+    import openpyxl
     import project_search_runtime as search
 
-    folder = {"name": "P25-001-ABC-Structure", "folder": {}}
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = "data 2025"
+    sheet.append(["Description", "Contact", "Status", "Project Code"])
+    sheet.append(["ODS25-123-STR-ABC - Structure", "Émilie Roy", "Accept", "P25-001-ABC"])
+    content = io.BytesIO()
+    workbook.save(content)
 
     def children(token, sender, path):
-        if path == search.ROOT:
+        if path == search.PROJECT_ROOT:
             return [{"name": "2026", "folder": {}}, {"name": "2025", "folder": {}}]
-        if path.endswith("2026"):
+        if path.endswith("Projects/2026"):
             raise RuntimeError("unavailable")
-        return [folder.copy()]
+        if path.endswith("Projects/2025"):
+            return [{"name": "P25-001-ABC-Structure", "folder": {}, "webUrl": "https://example.com/project"}]
+        if path == search.OFFER_ROOT:
+            return [{"name": "ODS25-123-STR-ABC.pdf", "webUrl": "https://example.com/offer"}]
+        if path == search.INVOICE_ROOT:
+            return [{"name": "2025", "folder": {}}]
+        if path.endswith("Facture/2025"):
+            return [{"name": "FAC25-007_P25-001-ABC.pdf", "webUrl": "https://example.com/invoice"}]
+        return []
 
     with patch.object(app, "microsoft_email_config", return_value={"EMAIL_SENDER": "bot@example.com"}), \
          patch.object(app, "graph_access_token", return_value="token"), \
+         patch.object(app, "download_onedrive_path", return_value=content.getvalue()), \
          patch.object(app, "list_onedrive_children", side_effect=children), \
-         patch.object(ods_runtime, "_invoice_clients_for_all_projects", side_effect=lambda items: items):
-        items, unavailable = search.load_projects()
-    assert unavailable
-    assert search.find_projects(items, "001")[0]["name"] == folder["name"]
+         patch.object(ods_runtime, "_invoice_clients_for_all_projects", side_effect=lambda items: [{**item, "client_name": "Émilie Roy"} for item in items]):
+        records, incomplete = search.load_records()
+    assert incomplete
+    assert {record['kind'] for record in search.find_records(records, "emilie")} == {"project", "offer", "invoice"}
+    assert search.find_records(records, "FAC25-007")[0]["url"] == "https://example.com/invoice"
