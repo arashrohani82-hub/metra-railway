@@ -3106,7 +3106,7 @@ def setup():
 
     webhook_payload = {
         'url': f"{railway_url}/webhook/telegram",
-        'allowed_updates': ['message', 'callback_query'],
+        'allowed_updates': ['message', 'callback_query', 'inline_query'],
     }
     if WEBHOOK_SECRET:
         webhook_payload['secret_token'] = WEBHOOK_SECRET
@@ -3120,6 +3120,7 @@ def setup():
         f'https://api.telegram.org/bot{BOT_TOKEN}/setMyCommands',
         json={
             'commands': [
+                {'command': 'search', 'description': 'Rechercher offres, projets et factures'},
                 {'command': 'start', 'description': 'Démarrer et afficher le menu'},
                 {'command': 'nouveau', 'description': 'Créer une nouvelle offre'},
                 {'command': 'aide', 'description': "Afficher le guide d'utilisation"},

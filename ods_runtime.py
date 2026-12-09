@@ -51,7 +51,7 @@ def force_telegram_webhook():
 
         payload = {
             "url": WEBHOOK_URL,
-            "allowed_updates": ["message", "callback_query"],
+            "allowed_updates": ["message", "callback_query", "inline_query"],
             "drop_pending_updates": False,
         }
         secret = getattr(legacy, "WEBHOOK_SECRET", "")

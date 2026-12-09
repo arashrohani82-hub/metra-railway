@@ -44,6 +44,7 @@ _menu_refreshed_chats = set()
 
 def refresh_reply_keyboard(chat_id):
     """Replace Telegram's cached keyboard once on the next authorized interaction."""
+    project_search_runtime.ensure_pinned_search(chat_id)
     with _menu_refresh_lock:
         if chat_id in _menu_refreshed_chats:
             return
@@ -187,7 +188,7 @@ import loi16_runtime  # noqa: E402
 loi16_runtime.install(ods_app, department_patch)
 import standalone_invoice_runtime
 import project_search_runtime
-project_search_runtime.install_menu()
+project_search_runtime.start_inline_shortcut()
 _french_department_dispatch = department_dispatch
 
 

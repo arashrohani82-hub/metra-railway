@@ -1,9 +1,13 @@
 """Search project, proposal, and invoice records from the bot's existing archives."""
 
 import io
+import hashlib
+import os
 import re
 import secrets
+import sqlite3
 import threading
+import time
 import unicodedata
 
 import openpyxl
@@ -22,18 +26,84 @@ INVOICE_ROOT = 'Metra Structure Inc/Financial/Facture'
 RESULT_LIMIT = 8
 MAX_RESULTS = 80
 PREFIX = 'global_search:'
+INLINE_PREFIX = 'global_search_inline:'
+INLINE_RESULT_MARKER = '🔎 Résultat\n'
 _pending = set()
 _lock = threading.Lock()
+_cache_lock = threading.Lock()
+_pin_lock = threading.Lock()
+_cache = (0.0, [], False)
+_inline_ready = False
 
 
-def install_menu():
-    previous = legacy.main_menu
+def start_inline_shortcut():
+    threading.Thread(target=_configure_inline, name='telegram-inline-search', daemon=True).start()
 
-    def menu():
-        markup = previous()
-        return {**markup, 'keyboard': [[{'text': BUTTON}], *markup['keyboard']]}
 
-    legacy.main_menu = menu
+def _configure_inline():
+    global _inline_ready
+    if not legacy.BOT_TOKEN:
+        return
+    api = f'https://api.telegram.org/bot{legacy.BOT_TOKEN}'
+    try:
+        settings = legacy.req.post(f'{api}/setMySettings', json={
+            'supports_inline_queries': True,
+            'inline_query_placeholder': 'Nom du client ou numéro ODS, P, FAC',
+        }, timeout=15).json()
+        legacy.req.post(f'{api}/setMyCommands', json={'commands': [
+            {'command': 'search', 'description': 'Rechercher offres, projets et factures'},
+            {'command': 'start', 'description': 'Démarrer et afficher le menu'},
+            {'command': 'nouveau', 'description': 'Créer une nouvelle offre'},
+            {'command': 'aide', 'description': "Afficher le guide d'utilisation"},
+            {'command': 'annuler', 'description': "Annuler l'opération en cours"},
+        ]}, timeout=15)
+        _inline_ready = bool(settings.get('ok'))
+        if not _inline_ready:
+            legacy.logger.warning('Telegram inline search settings rejected: %s', settings.get('description'))
+            return
+        legacy.logger.info('Telegram inline search enabled')
+        for chat_id in legacy.ALLOWED_USERS:
+            ensure_pinned_search(chat_id)
+        cached_records()
+    except Exception:
+        legacy.logger.exception('Telegram inline search setup failed')
+
+
+def ensure_pinned_search(chat_id):
+    if not _inline_ready or chat_id not in legacy.ALLOWED_USERS:
+        return
+    with _pin_lock, sqlite3.connect(os.path.join(legacy.DATA_DIR, 'search_pins.sqlite3')) as db:
+        db.execute('CREATE TABLE IF NOT EXISTS pins (chat_id INTEGER PRIMARY KEY, message_id INTEGER NOT NULL, pinned INTEGER NOT NULL)')
+        row = db.execute('SELECT message_id, pinned FROM pins WHERE chat_id = ?', (chat_id,)).fetchone()
+        if row and row[1]:
+            return
+        api = f'https://api.telegram.org/bot{legacy.BOT_TOKEN}'
+        try:
+            if row:
+                message_id = row[0]
+            else:
+                sent = legacy.req.post(f'{api}/sendMessage', json={
+                    'chat_id': chat_id, 'text': '🔎 Recherche rapide · nom du client ou numéro',
+                    'reply_markup': {'inline_keyboard': [[{
+                        'text': '🔎 Rechercher', 'switch_inline_query_current_chat': '',
+                    }]]},
+                }, timeout=15).json()
+                if not sent.get('ok'):
+                    legacy.logger.warning('Search shortcut not sent: %s', sent.get('description'))
+                    return
+                message_id = sent['result']['message_id']
+                db.execute('INSERT INTO pins VALUES (?, ?, 0)', (chat_id, message_id))
+                db.commit()
+            pinned = legacy.req.post(f'{api}/pinChatMessage', json={
+                'chat_id': chat_id, 'message_id': message_id, 'disable_notification': True,
+            }, timeout=15).json()
+            if pinned.get('ok'):
+                db.execute('UPDATE pins SET pinned = 1 WHERE chat_id = ?', (chat_id,))
+                legacy.logger.info('Telegram search shortcut pinned')
+            else:
+                legacy.logger.warning('Search shortcut not pinned: %s', pinned.get('description'))
+        except Exception:
+            legacy.logger.exception('Telegram search shortcut setup failed')
 
 
 def search_key(value):
@@ -213,6 +283,95 @@ def load_records():
     return records, incomplete
 
 
+def cached_records():
+    global _cache
+    with _cache_lock:
+        if time.monotonic() - _cache[0] > 90:
+            records, incomplete = load_records()
+            _cache = (time.monotonic(), records, incomplete)
+        return _cache[1], _cache[2]
+
+
+def inline_id(item):
+    identity = f"{item['kind']}|{item['name']}|{item.get('path', '')}"
+    return hashlib.sha256(identity.encode('utf-8')).hexdigest()[:16]
+
+
+def inline_buttons(item):
+    identifier = inline_id(item)
+    def button(label, action):
+        return {'text': label, 'callback_data': f'{INLINE_PREFIX}{identifier}:{action}'}
+
+    if item['kind'] == 'project':
+        return [[button('🧾 Facturation et paiements', 'project')]]
+    if item['kind'] == 'invoice':
+        return [[button('🧾 Recevoir le PDF ici', 'file')]]
+    rows = []
+    if item.get('linked_project'):
+        rows.append([button('📁 Ouvrir le projet', 'linked')])
+    elif not projects._project_number(item.get('project')):
+        rows.append([button('✅ Convertir en projet', 'convert')])
+    if item.get('path'):
+        rows.append([button('📄 Recevoir le PDF ici', 'file')])
+    if item.get('status', '').casefold() not in ('accept', 'accepted', 'refused', 'closed'):
+        rows.append([button('📬 Suivi de l’offre', 'followup')])
+    return rows or [[button('📄 Voir les détails', 'open')]]
+
+
+def handle_inline_query(query):
+    actor_id = (query.get('from') or {}).get('id')
+    query_id = query.get('id')
+    if not query_id:
+        return
+    results = []
+    text = str(query.get('query') or '').strip()
+    if actor_id in legacy.ALLOWED_USERS and len(search_key(text)) >= 2:
+        try:
+            records, _ = cached_records()
+            icons = {'project': '📁', 'offer': '📄', 'invoice': '🧾'}
+            for item in find_records(records, text)[:30]:
+                title = f"{icons[item['kind']]} {item['reference']} · {item.get('client') or ''}".strip(' ·')
+                detail = item.get('name') or item['reference']
+                results.append({
+                    'type': 'article', 'id': inline_id(item), 'title': title[:100],
+                    'description': detail[:120],
+                    'input_message_content': {'message_text': f'{INLINE_RESULT_MARKER}{title}\n{detail}'[:400]},
+                    'reply_markup': {'inline_keyboard': inline_buttons(item)},
+                })
+        except Exception:
+            legacy.logger.exception('Telegram inline search failed')
+    try:
+        legacy.req.post(f'https://api.telegram.org/bot{legacy.BOT_TOKEN}/answerInlineQuery',
+                        json={'inline_query_id': query_id, 'results': results,
+                              'cache_time': 0, 'is_personal': True}, timeout=15)
+    except Exception:
+        legacy.logger.exception('Telegram inline results failed')
+
+
+def handle_inline_choice(chat_id, uid, send, data):
+    parts = data[len(INLINE_PREFIX):].split(':')
+    if len(parts) != 2:
+        return
+    identifier, action = parts
+    try:
+        records, incomplete = cached_records()
+    except Exception:
+        legacy.logger.exception('Telegram inline selection failed')
+        send('Impossible de retrouver le résultat. Réessayez la recherche.',
+             'Unable to retrieve the result. Search again.')
+        return
+    item = next((record for record in records if inline_id(record) == identifier), None)
+    if not item:
+        send('Résultat expiré. Relancez la recherche.', 'Result expired. Search again.')
+        return
+    key = secrets.token_hex(4)
+    session = legacy.user_data.setdefault(uid, {})
+    session['global_search'] = {'key': key, 'query': item['reference'], 'total': 1,
+                                'matches': [item], 'incomplete': incomplete}
+    legacy.save_user_data()
+    handle_choice(chat_id, uid, send, {'data': f'{PREFIX}{key}:{action}:0'})
+
+
 def show_results(chat_id, uid, send, page=0):
     selection = legacy.user_data.get(uid, {}).get('global_search') or {}
     matches = selection.get('matches') or []
@@ -356,12 +515,19 @@ def handle_choice(chat_id, uid, send, callback):
 
 
 def handle(update):
+    inline_query = update.get('inline_query') or {}
+    if inline_query:
+        handle_inline_query(inline_query)
+        return True
     message = update.get('message') or {}
     callback = update.get('callback_query') or {}
     actor = (callback or message).get('from') or {}
     actor_id = actor.get('id')
     chat = (callback.get('message') or message).get('chat') or {}
     chat_id = chat.get('id')
+    callback_data = str(callback.get('data') or '')
+    if not chat_id and callback_data.startswith(INLINE_PREFIX):
+        chat_id = actor_id
     if not chat_id or chat.get('type', 'private') != 'private' or actor_id not in legacy.ALLOWED_USERS:
         return False
 
@@ -390,18 +556,24 @@ def handle(update):
         finally:
             proposal_language.LANGUAGE.reset(token)
 
-    callback_data = str(callback.get('data') or '')
-    if callback_data.startswith(PREFIX):
+    if callback_data.startswith((PREFIX, INLINE_PREFIX)):
         try:
             legacy.req.post(
                 f'https://api.telegram.org/bot{legacy.BOT_TOKEN}/answerCallbackQuery',
                 json={'callback_query_id': callback.get('id')}, timeout=3)
         except Exception:
             legacy.logger.exception('Search callback acknowledgement failed')
-        handle_choice(chat_id, uid, send, callback)
+        if callback_data.startswith(INLINE_PREFIX):
+            handle_inline_choice(chat_id, uid, send, callback_data)
+        else:
+            handle_choice(chat_id, uid, send, callback)
         return True
 
     text = str(message.get('text') or '').strip()
+    if text.startswith(INLINE_RESULT_MARKER):
+        with _lock:
+            _pending.discard(chat_id)
+        return True
     command, _, argument = text.partition(' ')
     if text in (BUTTON, EN_BUTTON, *OLD_BUTTONS) or command in ('/rechercher', '/search'):
         if text in (BUTTON, EN_BUTTON, *OLD_BUTTONS):
@@ -434,7 +606,7 @@ def handle(update):
              'Enter at least two characters. Tap 🔎 Search records to try again.')
         return True
     try:
-        items, unavailable = load_records()
+        items, unavailable = cached_records()
     except Exception:
         legacy.logger.exception('Search failed')
         send('Les archives sont indisponibles. Réessayez dans un instant.',

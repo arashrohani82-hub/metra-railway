@@ -97,9 +97,9 @@ def test_global_search_finds_client_offer_invoice_and_preserves_draft():
          patch.object(app, "download_onedrive_path", return_value=b"%PDF-sample") as download, \
          patch.object(app, "graph_access_token", return_value="token"), \
          patch.object(app, "tg_doc") as document, \
-         patch.object(search, "load_records", return_value=(records, False)):
+         patch.object(search, "cached_records", return_value=(records, False)):
         runtime.department_dispatch(message(search.BUTTON))
-        assert app.main_menu()["keyboard"][0] == [{"text": search.BUTTON}]
+        assert not any(cell.get('text') == search.BUTTON for row in app.main_menu()['keyboard'] for cell in row)
         runtime.department_dispatch(message("emilie"))
         assert len(tg.call_args.args[2]) == 3
         key = app.user_data[uid]['global_search']['key']
@@ -171,7 +171,7 @@ def test_search_can_convert_an_accepted_offer_without_a_project():
          patch.object(app, 'tg', return_value=True) as tg, \
          patch.object(app.req, 'post'), \
          patch.object(app.executor, 'submit') as submit, \
-         patch.object(search, 'load_records', return_value=([offer], False)):
+         patch.object(search, 'cached_records', return_value=([offer], False)):
         runtime.department_dispatch({'message': {'from': {'id': user_id}, 'chat': {'id': user_id},
                                                  'text': '/rechercher ODS26-125'}})
         key = app.user_data[str(user_id)]['global_search']['key']
@@ -228,3 +228,51 @@ def test_search_result_quotes_original_status_message_when_available():
     assert sent[0]['reply_parameters']['message_id'] == 901
     assert any('convert:0' in button['callback_data'] for row in sent[0]['reply_markup']['inline_keyboard']
                for button in row)
+
+
+def test_inline_search_opens_results_without_a_prompt():
+    import project_search_runtime as search
+    from unittest.mock import Mock
+
+    user_id = 987654330
+    offer = {'kind': 'offer', 'reference': 'ODS26-125-STR-TMN', 'name': 'Inspection',
+             'client': 'Eliot Ngwa', 'project': '', 'status': 'Accept'}
+    with patch.object(app, 'ALLOWED_USERS', {user_id}), \
+         patch.dict(app.user_data, {str(user_id): {}}), \
+         patch.object(search, 'cached_records', return_value=([offer], False)), \
+         patch.object(app.req, 'post', return_value=Mock(status_code=200, json=lambda: {'ok': True})) as post, \
+         patch.object(app.executor, 'submit') as submit:
+        runtime.department_dispatch({'inline_query': {'id': 'query-id', 'from': {'id': user_id},
+                                                       'query': 'Eliot', 'chat_type': 'private'}})
+        payload = post.call_args.kwargs['json']
+        assert payload['inline_query_id'] == 'query-id'
+        assert len(payload['results']) == 1
+        assert search.handle({'message': {'from': {'id': user_id}, 'chat': {'id': user_id},
+                              'text': payload['results'][0]['input_message_content']['message_text']}})
+        button = payload['results'][0]['reply_markup']['inline_keyboard'][0][0]
+        assert 'convert' in button['callback_data']
+        runtime.department_dispatch({'callback_query': {
+            'id': 'choice', 'from': {'id': user_id}, 'inline_message_id': 'inline-message',
+            'data': button['callback_data'],
+        }})
+        assert submit.call_args.args[3] == {'reference': offer['reference']}
+
+
+def test_search_shortcut_pins_once():
+    import project_search_runtime as search
+    from unittest.mock import Mock
+
+    chat_id = 987654331
+    with tempfile.TemporaryDirectory() as directory, \
+         patch.object(app, 'DATA_DIR', directory), \
+         patch.object(app, 'ALLOWED_USERS', {chat_id}), \
+         patch.object(search, '_inline_ready', True), \
+         patch.object(app.req, 'post', side_effect=[
+             Mock(json=lambda: {'ok': True, 'result': {'message_id': 501}}),
+             Mock(json=lambda: {'ok': True}),
+         ]) as post:
+        search.ensure_pinned_search(chat_id)
+        search.ensure_pinned_search(chat_id)
+        assert post.call_count == 2
+        assert post.call_args_list[0].kwargs['json']['reply_markup']['inline_keyboard'][0][0][
+            'switch_inline_query_current_chat'] == ''
