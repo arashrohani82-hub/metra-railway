@@ -74,8 +74,6 @@ def department_dispatch(update):
     user = callback.get('from') or (update or {}).get('message', {}).get('from') or {}
     uid = str(user.get('id') or chat_id or '')
     data = ods_app.user_data.get(uid, {}) if uid else {}
-    if chat_id and user.get('id') in ods_app.ALLOWED_USERS:
-        refresh_reply_keyboard(chat_id)
     if not callback and str(message.get('text') or '').strip() == '/menu':
         if user.get('id') not in ods_app.ALLOWED_USERS:
             ods_app.tg(chat_id, '⛔ Ce bot est privé.')
@@ -188,10 +186,20 @@ proposal_language.install(ods_app, department_patch)
 import loi16_runtime  # noqa: E402
 loi16_runtime.install(ods_app, department_patch)
 import standalone_invoice_runtime
+import project_search_runtime
+project_search_runtime.install_menu()
 _french_department_dispatch = department_dispatch
 
 
 def department_dispatch(update):
+    callback = (update or {}).get('callback_query') or {}
+    message = callback.get('message') or (update or {}).get('message') or {}
+    chat_id = (message.get('chat') or {}).get('id')
+    actor = (callback or message).get('from') or {}
+    if chat_id and actor.get('id') in ods_app.ALLOWED_USERS:
+        refresh_reply_keyboard(chat_id)
+    if project_search_runtime.handle(update or {}):
+        return
     # Draft storage has its own language and state, independent of ODS intake.
     if marketing_contact_runtime.handle(update or {}):
         return

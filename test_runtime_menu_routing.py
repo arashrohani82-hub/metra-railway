@@ -69,3 +69,52 @@ def test_menu_refresh_includes_review_button():
         keyboard = tg.call_args.kwargs['reply_markup']['keyboard']
         assert any(cell.get('text') == google_review_runtime.BUTTON for row in keyboard for cell in row)
 
+
+
+def test_project_search_uses_client_or_number_and_preserves_draft():
+    import project_search_runtime as search
+
+    user_id = 987654326
+    uid = str(user_id)
+    draft = {"waiting_field": "special_note", "department": "CIV"}
+    item = {
+        "name": "P26-059-PHH-Agrandissement",
+        "client_name": "Émilie Roy",
+        "webUrl": "https://metrastructure-my.sharepoint.com/example",
+    }
+
+    def message(text):
+        return {"message": {"from": {"id": user_id}, "chat": {"id": user_id}, "text": text}}
+
+    with patch.object(app, "ALLOWED_USERS", {user_id}), \
+         patch.dict(app.user_data, {uid: draft.copy()}), \
+         patch.object(app, "tg", return_value=True) as tg, \
+         patch.object(search, "load_projects", return_value=([item], False)):
+        runtime.department_dispatch(message(search.BUTTON))
+        assert app.main_menu()["keyboard"][0] == [{"text": search.BUTTON}]
+        runtime.department_dispatch(message("emilie"))
+        assert tg.call_args.args[2][0][0]["url"] == item["webUrl"]
+        runtime.department_dispatch(message("/rechercher p26 059"))
+        assert "P26-059-PHH" in tg.call_args.args[1]
+        assert app.user_data[uid] == draft
+
+
+def test_project_search_checks_older_years_and_keeps_available_results():
+    import project_search_runtime as search
+
+    folder = {"name": "P25-001-ABC-Structure", "folder": {}}
+
+    def children(token, sender, path):
+        if path == search.ROOT:
+            return [{"name": "2026", "folder": {}}, {"name": "2025", "folder": {}}]
+        if path.endswith("2026"):
+            raise RuntimeError("unavailable")
+        return [folder.copy()]
+
+    with patch.object(app, "microsoft_email_config", return_value={"EMAIL_SENDER": "bot@example.com"}), \
+         patch.object(app, "graph_access_token", return_value="token"), \
+         patch.object(app, "list_onedrive_children", side_effect=children), \
+         patch.object(ods_runtime, "_invoice_clients_for_all_projects", side_effect=lambda items: items):
+        items, unavailable = search.load_projects()
+    assert unavailable
+    assert search.find_projects(items, "001")[0]["name"] == folder["name"]
