@@ -2,6 +2,7 @@
 
 import io
 import re
+import secrets
 import threading
 import unicodedata
 
@@ -19,6 +20,8 @@ PROJECT_ROOT = 'Metra Structure Inc/Projects'
 OFFER_ROOT = 'Metra Structure Inc/Offre de service'
 INVOICE_ROOT = 'Metra Structure Inc/Financial/Facture'
 RESULT_LIMIT = 8
+MAX_RESULTS = 80
+PREFIX = 'global_search:'
 _pending = set()
 _lock = threading.Lock()
 
@@ -129,10 +132,12 @@ def load_offers(token, sender):
         legacy.logger.exception('Offer PDFs unavailable for search links')
         archive = []
         partial = True
-    pdfs = {offer_reference(item.get('name')): item.get('webUrl') for item in archive
+    pdfs = {offer_reference(item.get('name')): item for item in archive
             if str(item.get('name') or '').lower().endswith('.pdf')}
     for ref, entry in offers.items():
-        entry['url'] = pdfs.get(ref) or ''
+        pdf = pdfs.get(ref) or {}
+        entry['url'] = pdf.get('webUrl') or ''
+        entry['path'] = f'{OFFER_ROOT}/{pdf["name"]}' if pdf.get('name') else ''
     return list(offers.values()), partial
 
 
@@ -164,7 +169,8 @@ def load_invoices(token, owner):
             project = re.search(r'P\d{2}-\d{3}(?:-[A-Z0-9]{2,5})?', filename, re.I)
             items.append({'kind': 'invoice', 'reference': reference.group(0).upper() if reference else filename,
                           'project': project.group(0).upper() if project else '',
-                          'name': filename, 'url': file.get('webUrl') or ''})
+                          'name': filename, 'url': file.get('webUrl') or '',
+                          'path': f'{path}/{filename}'})
     return items, partial
 
 
@@ -203,6 +209,128 @@ def load_records():
     return records, incomplete
 
 
+def show_results(chat_id, uid, send, page=0):
+    selection = legacy.user_data.get(uid, {}).get('global_search') or {}
+    matches = selection.get('matches') or []
+    key = selection.get('key')
+    start = page * RESULT_LIMIT
+    if not key or start >= len(matches):
+        send('Cette recherche a expiré. Lancez une nouvelle recherche.',
+             'This search expired. Start a new search.')
+        return
+    fr = f'🔎 {selection["total"]} résultat(s) pour « {selection["query"]} »\nChoisissez un résultat :'
+    en = f'🔎 {selection["total"]} result(s) for “{selection["query"]}”\nChoose a result:'
+    rows = []
+    icons = {'project': '📁', 'offer': '📄', 'invoice': '🧾'}
+    for index in range(start, min(start + RESULT_LIMIT, len(matches))):
+        item = matches[index]
+        label = f"{icons[item['kind']]} {item['reference']}"
+        if item.get('client'):
+            label += f" · {item['client']}"
+        rows.append([{'text': label[:65], 'callback_data': f'{PREFIX}{key}:open:{index}'}])
+    navigation = []
+    if page:
+        navigation.append({'text': '◀️', 'callback_data': f'{PREFIX}{key}:page:{page - 1}'})
+    if start + RESULT_LIMIT < len(matches):
+        navigation.append({'text': '▶️', 'callback_data': f'{PREFIX}{key}:page:{page + 1}'})
+    if navigation:
+        rows.append(navigation)
+    if selection.get('incomplete'):
+        fr += '\nCertains dossiers sont temporairement indisponibles.'
+        en += '\nSome folders are temporarily unavailable.'
+    if selection['total'] > MAX_RESULTS:
+        fr += f'\n{MAX_RESULTS} premiers résultats affichés. Précisez votre recherche.'
+        en += f'\nShowing the first {MAX_RESULTS} results. Narrow your search.'
+    send(fr, en, rows)
+
+
+def show_item(chat_id, uid, send, item, key, index):
+    kind = item['kind']
+    reference = item['reference']
+    back = {'text': '◀️ Résultats', 'callback_data': f'{PREFIX}{key}:back:{index // RESULT_LIMIT}'}
+    if kind == 'project':
+        folder = item['name']
+        fr = f'📁 Projet {reference}\nClient : {item.get("client") or "—"}\nDossier : {folder}'
+        en = f'📁 Project {reference}\nClient: {item.get("client") or "—"}\nFolder: {folder}'
+        rows = [[{'text': '🧾 Facturation et paiements', 'callback_data': f'{PREFIX}{key}:project:{index}'}]]
+    elif kind == 'offer':
+        fr = (f'📄 Offre {reference}\nClient : {item.get("client") or "—"}\n'
+              f'Statut : {item.get("status") or "—"}\nDescription : {item["name"]}')
+        en = (f'📄 Proposal {reference}\nClient: {item.get("client") or "—"}\n'
+              f'Status: {item.get("status") or "—"}\nDescription: {item["name"]}')
+        rows = [[{'text': '📄 Recevoir le PDF ici', 'callback_data': f'{PREFIX}{key}:file:{index}'}]] if item.get('path') else []
+        if item.get('status', '').casefold() not in ('accept', 'accepted', 'refused', 'closed'):
+            rows.append([{'text': '📬 Suivi de l’offre', 'callback_data': f'{PREFIX}{key}:followup:{index}'}])
+    else:
+        fr = f'🧾 Facture {reference}\nClient : {item.get("client") or "—"}\nFichier : {item["name"]}'
+        en = f'🧾 Invoice {reference}\nClient: {item.get("client") or "—"}\nFile: {item["name"]}'
+        rows = [[{'text': '🧾 Recevoir le PDF ici', 'callback_data': f'{PREFIX}{key}:file:{index}'}]]
+    rows.append([back])
+    send(fr, en, rows)
+
+
+def handle_choice(chat_id, uid, send, callback):
+    data = str(callback.get('data') or '')
+    parts = data.split(':')
+    if len(parts) != 4 or not parts[3].isdigit():
+        return
+    _, key, action, number = parts
+    selection = legacy.user_data.get(uid, {}).get('global_search') or {}
+    if selection.get('key') != key:
+        send('Cette recherche a expiré. Lancez une nouvelle recherche.',
+             'This search expired. Start a new search.')
+        return
+    if action in ('page', 'back'):
+        show_results(chat_id, uid, send, int(number))
+        return
+    index = int(number)
+    matches = selection.get('matches') or []
+    if index >= len(matches):
+        send('Résultat introuvable. Lancez une nouvelle recherche.',
+             'Result unavailable. Start a new search.')
+        return
+    item = matches[index]
+    if action == 'open':
+        show_item(chat_id, uid, send, item, key, index)
+    elif action == 'file' and item['kind'] in ('offer', 'invoice') and item.get('path'):
+        try:
+            owner = (legacy.microsoft_email_config()['EMAIL_SENDER'] if item['kind'] == 'offer'
+                     else legacy.INVOICE_DRIVE_OWNER)
+            content = legacy.download_onedrive_path(legacy.graph_access_token(), owner, item['path'])
+            legacy.tg_doc(chat_id, io.BytesIO(content), item['name'] if item['kind'] == 'invoice'
+                          else f'{item["reference"]}.pdf', item['reference'])
+        except Exception:
+            legacy.logger.exception('Search result PDF download failed')
+            send('Impossible de récupérer ce PDF. Réessayez plus tard.',
+                 'Unable to retrieve this PDF. Try again later.')
+    elif action == 'project' and item['kind'] == 'project':
+        session = legacy.user_data.setdefault(uid, {})
+        choice_id = secrets.token_hex(6)
+        session.setdefault('invoice_project_choices', {})[choice_id] = {
+            'folder': item['name'], 'web_url': item.get('url') or '',
+            'client': item.get('client') or ''}
+        legacy.save_user_data()
+        projects.select_onedrive_project(chat_id, uid, choice_id)
+    elif action == 'followup' and item['kind'] == 'offer':
+        try:
+            import offer_followup_runtime as followup
+            offer = next((dict(row) for row in followup.load_open_offers()
+                          if row['reference'] == item['reference']), None)
+            if not offer:
+                send('Cette offre n’est plus dans le suivi des offres ouvertes.',
+                     'This proposal is no longer in the open proposal follow-up list.')
+                return
+            session = legacy.user_data.setdefault(uid, {})
+            session['offer_followup_selected'] = offer
+            session['offer_followup_month'] = followup._month_key(offer.get('date'))
+            legacy.save_user_data()
+            followup.show_offer(chat_id, uid)
+        except Exception:
+            legacy.logger.exception('Search offer follow-up failed')
+            send('Impossible d’ouvrir le suivi. Réessayez plus tard.',
+                 'Unable to open follow-up. Try again later.')
+
+
 def handle(update):
     message = update.get('message') or {}
     callback = update.get('callback_query') or {}
@@ -223,6 +351,17 @@ def handle(update):
             return legacy.tg(chat_id, en if english else fr, buttons)
         finally:
             proposal_language.LANGUAGE.reset(token)
+
+    callback_data = str(callback.get('data') or '')
+    if callback_data.startswith(PREFIX):
+        try:
+            legacy.req.post(
+                f'https://api.telegram.org/bot{legacy.BOT_TOKEN}/answerCallbackQuery',
+                json={'callback_query_id': callback.get('id')}, timeout=3)
+        except Exception:
+            legacy.logger.exception('Search callback acknowledgement failed')
+        handle_choice(chat_id, uid, send, callback)
+        return True
 
     text = str(message.get('text') or '').strip()
     command, _, argument = text.partition(' ')
@@ -264,32 +403,18 @@ def handle(update):
              'The archive is unavailable. Try again in a moment.')
         return True
     matches = find_records(items, query)
-    rows = []
     if not matches:
         fr = 'Aucun résultat. Essayez le nom de famille ou un numéro complet.'
         en = 'No results. Try a last name or full reference number.'
-    else:
-        shown = matches[:RESULT_LIMIT]
-        total = len(matches)
-        fr = f'🔎 Résultats · {total}'
-        en = f'🔎 Results · {total}'
-        if total > RESULT_LIMIT:
-            fr += f'\n{RESULT_LIMIT} premiers résultats. Précisez la recherche pour affiner.'
-            en += f'\nShowing {RESULT_LIMIT} results. Enter a more specific search to narrow them.'
-        icons = {'project': '📁', 'offer': '📄', 'invoice': '🧾'}
-        for item in shown:
-            label = f"{icons[item['kind']]} {item['reference']}"
-            if item.get('client'):
-                label += f" · {item['client']}"
-            detail = item.get('name', '')[:120]
-            if item['kind'] == 'offer' and item.get('status'):
-                detail += f" · {item['status']}"
-            fr += f'\n\n{label}\n{detail}'
-            en += f'\n\n{label}\n{detail}'
-            if str(item.get('url') or '').startswith('https://'):
-                rows.append([{'text': label[:72], 'url': item['url']}])
-    if unavailable:
-        fr += '\n\nUne partie des archives est momentanément indisponible.'
-        en += '\n\nSome archive folders are temporarily unavailable.'
-    send(fr, en, rows)
+        if unavailable:
+            fr += '\nUne partie des archives est momentanément indisponible.'
+            en += '\nSome archive folders are temporarily unavailable.'
+        send(fr, en)
+        return True
+    session = legacy.user_data.setdefault(uid, {})
+    session['global_search'] = {'key': secrets.token_hex(4), 'query': query,
+                                'matches': matches[:MAX_RESULTS], 'total': len(matches),
+                                'incomplete': unavailable}
+    legacy.save_user_data()
+    show_results(chat_id, uid, send)
     return True

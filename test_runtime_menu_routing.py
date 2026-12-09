@@ -78,27 +78,47 @@ def test_global_search_finds_client_offer_invoice_and_preserves_draft():
     uid = str(user_id)
     draft = {"waiting_field": "special_note", "department": "CIV"}
     records = [
-        {"kind": "offer", "reference": "ODS26-119-CIV-QLQ", "name": "ODS26-119-CIV-QLQ - Drainage", "client": "Émilie Roy", "project": "P26-059-PHH", "url": "https://example.com/offer"},
+        {"kind": "offer", "reference": "ODS26-119-CIV-QLQ", "name": "ODS26-119-CIV-QLQ - Drainage", "client": "Émilie Roy", "project": "P26-059-PHH", "path": "Metra Structure Inc/Offre de service/ODS26-119-CIV-QLQ.pdf"},
         {"kind": "project", "reference": "P26-059", "name": "P26-059-PHH-Agrandissement", "client": "Émilie Roy", "url": "https://example.com/project"},
-        {"kind": "invoice", "reference": "FAC26-113", "name": "FAC26-113_P26-059-PHH.pdf", "client": "Émilie Roy", "project": "P26-059-PHH", "url": "https://example.com/invoice"},
+        {"kind": "invoice", "reference": "FAC26-113", "name": "FAC26-113_P26-059-PHH.pdf", "client": "Émilie Roy", "project": "P26-059-PHH", "path": "Metra Structure Inc/Financial/Facture/2026/FAC26-113_P26-059-PHH.pdf"},
     ]
 
     def message(text):
         return {"message": {"from": {"id": user_id}, "chat": {"id": user_id}, "text": text}}
 
+    def click(data):
+        return {"callback_query": {"id": "search-choice", "data": data,
+                                   "from": {"id": user_id}, "message": {"chat": {"id": user_id}}}}
+
     with patch.object(app, "ALLOWED_USERS", {user_id}), \
          patch.dict(app.user_data, {uid: draft.copy()}), \
          patch.object(app, "tg", return_value=True) as tg, \
+         patch.object(app.req, "post"), \
+         patch.object(app, "download_onedrive_path", return_value=b"%PDF-sample") as download, \
+         patch.object(app, "graph_access_token", return_value="token"), \
+         patch.object(app, "tg_doc") as document, \
          patch.object(search, "load_records", return_value=(records, False)):
         runtime.department_dispatch(message(search.BUTTON))
         assert app.main_menu()["keyboard"][0] == [{"text": search.BUTTON}]
         runtime.department_dispatch(message("emilie"))
         assert len(tg.call_args.args[2]) == 3
+        key = app.user_data[uid]['global_search']['key']
+        runtime.department_dispatch(click(f'{search.PREFIX}{key}:open:1'))
+        assert 'P26-059' in tg.call_args.args[1]
+        runtime.department_dispatch(click(f'{search.PREFIX}{key}:project:1'))
+        assert 'Quel type d’opération?' in tg.call_args.args[1]
+        assert app.user_data[uid]['invoice_project_mode']['folder'] == records[1]['name']
         runtime.department_dispatch(message("/rechercher fac26-113"))
-        assert tg.call_args.args[2][0][0]["url"] == "https://example.com/invoice"
+        key = app.user_data[uid]['global_search']['key']
+        assert tg.call_args.args[2][0][0]['callback_data'] == f'{search.PREFIX}{key}:open:0'
+        runtime.department_dispatch(click(f'{search.PREFIX}{key}:open:0'))
+        assert tg.call_args.args[2][0][0]['callback_data'] == f'{search.PREFIX}{key}:file:0'
+        runtime.department_dispatch(click(f'{search.PREFIX}{key}:file:0'))
+        assert download.call_args.args[2] == records[2]['path']
+        document.assert_called_once()
         runtime.department_dispatch(message("/rechercher ods26-119"))
-        assert tg.call_args.args[2][0][0]["url"] == "https://example.com/offer"
-        assert app.user_data[uid] == draft
+        assert tg.call_args.args[2][0][0]['text'].startswith('📄 ODS26-119')
+        assert all(app.user_data[uid][field] == value for field, value in draft.items())
 
 
 def test_global_search_reads_historic_offer_and_invoice_archives():
