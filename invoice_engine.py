@@ -1,4 +1,5 @@
 import io
+from decimal import Decimal, ROUND_HALF_UP
 import os
 import re
 from datetime import date, timedelta
@@ -179,6 +180,21 @@ def generate_invoice_pdf(data, invoice_number, percentage=None, fixed_amount=Non
     invoice_date = invoice_date or date.today()
     due_date = invoice_date + timedelta(days=30)
     values = invoice_values(data.get("price") or 0, percentage, fixed_amount)
+    fees = data.get("invoice_fees") or []
+    base = values["subtotal"]
+    if fees:
+        subtotal = taxable = Decimal(str(base))
+        for fee in fees:
+            amount = Decimal(fee["amount"])
+            if not amount.is_finite() or amount <= 0 or type(fee["taxable"]) is not bool:
+                raise ValueError("Frais invalides")
+            subtotal += amount
+            if fee["taxable"]:
+                taxable += amount
+        gst, qst = [(taxable * Decimal(str(rate))).quantize(Decimal(".01"), rounding=ROUND_HALF_UP)
+                    for rate in (GST_RATE, QST_RATE)]
+        values.update(subtotal=float(subtotal), gst=float(gst), qst=float(qst),
+                      total=float(subtotal + gst + qst), contract_subtotal=base)
     output = io.BytesIO()
     doc = SimpleDocTemplate(
         output,
@@ -188,6 +204,8 @@ def generate_invoice_pdf(data, invoice_number, percentage=None, fixed_amount=Non
         topMargin=1.1 * cm,
         bottomMargin=1.1 * cm,
     )
+    if fees:
+        doc.subject = f"Metra contract HT={base:.2f}"
     styles = getSampleStyleSheet()
     normal = ParagraphStyle(
         "InvoiceNormal", parent=styles["Normal"], fontName="Helvetica",
@@ -281,7 +299,7 @@ def generate_invoice_pdf(data, invoice_number, percentage=None, fixed_amount=Non
             Paragraph(description, normal),
             Paragraph("GQ", normal),
             Paragraph(f"$ {values['contract']:,.2f}", right),
-            Paragraph(f"$ {values['subtotal']:,.2f}", right),
+            Paragraph(f"$ {base:,.2f}", right),
         ],
         [
             Paragraph(
@@ -292,6 +310,12 @@ def generate_invoice_pdf(data, invoice_number, percentage=None, fixed_amount=Non
             "", "", "", "",
         ],
     ]
+    for fee in fees:
+        price = f"$ {Decimal(fee['amount']):,.2f}"
+        detail = f"<b>{escape(fee['title'])}</b><br/>{escape(fee['description'])}"
+        table_data.insert(-1, [Paragraph("1", normal), Paragraph(detail, normal),
+                               Paragraph("GQ" if fee["taxable"] else "-", normal),
+                               Paragraph(price, right), Paragraph(price, right)])
     invoice_lines = _service_lines(data)
     estimated_text_lines = sum(
         max(1, (len(str(line)) + 54) // 55) for line in invoice_lines
@@ -300,7 +324,8 @@ def generate_invoice_pdf(data, invoice_number, percentage=None, fixed_amount=Non
     services = Table(
         table_data,
         colWidths=[1.9 * cm, 9.55 * cm, 1.05 * cm, 2.75 * cm, 2.75 * cm],
-        rowHeights=[0.62 * cm, service_row_height, 0.62 * cm],
+        repeatRows=1,
+        rowHeights=None if fees else [0.62 * cm, service_row_height, 0.62 * cm],
     )
     services.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#B4CAE2")),
@@ -308,7 +333,7 @@ def generate_invoice_pdf(data, invoice_number, percentage=None, fixed_amount=Non
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ("ALIGN", (0, 0), (0, -1), "CENTER"),
         ("ALIGN", (2, 0), (2, -1), "CENTER"),
-        ("SPAN", (0, 2), (-1, 2)),
+        ("SPAN", (0, -1), (-1, -1)),
         ("LEFTPADDING", (0, 0), (-1, -1), 4),
         ("RIGHTPADDING", (0, 0), (-1, -1), 4),
     ]))

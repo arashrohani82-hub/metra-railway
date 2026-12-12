@@ -1,4 +1,5 @@
 import io
+import invoice_fees
 import logging
 import re
 import urllib.parse
@@ -36,6 +37,8 @@ def show_billing_address(chat_id, uid):
 
 def handle_billing_address(update):
     """Intercept billing edits before department/offer text routing."""
+    if invoice_fees.handle(update, legacy, show_invoice_preview_control):
+        return True
     if handle_purchase_order(update):
         return True
     cb = update.get('callback_query') or {}
@@ -243,7 +246,9 @@ def project_billed_total(data):
             normalized = re.sub(r'\s+', '', text).upper()
             if re.sub(r'\s+', '', token_key).upper() not in normalized:
                 continue
-            subtotal = _subtotal_from_text(text)
+            metadata = PdfReader(io.BytesIO(content)).metadata or {}
+            base = re.fullmatch(r'Metra contract HT=([0-9]+[.][0-9]{2})', metadata.get('/Subject') or '')
+            subtotal = float(base[1]) if base else _subtotal_from_text(text)
             if subtotal is None:
                 logger.warning('Could not read subtotal from invoice %s', name)
                 continue
@@ -355,6 +360,8 @@ def show_invoice_options_control(chat_id, uid):
         legacy.tg(chat_id, "⚠️ Sélectionnez d'abord un projet.")
         return
 
+    for field in ('fee_edit', 'invoice_fees', 'fee_key', 'fee_base'):
+        data.pop(field, None)
     if not data.get('project_address'):
         data['project_address'] = data.get('addr') or data.get('address') or ''
     if data.get('project_address'):
@@ -451,7 +458,7 @@ def show_invoice_preview_control(chat_id, uid, percentage=None, fixed_amount=Non
                 f"Nouvelle facture : {new_subtotal:,.2f} $\n"
                 f"Cumul demandé : {after:,.2f} $\n"
                 f"Maximum encore facturable : {max(status['remaining'], 0):,.2f} $\n\n"
-                "Choisissez un pourcentage ou un montant inférieur.",
+                "Entrez la part du contrat uniquement. Ajoutez les frais supplémentaires sous l’aperçu PDF.",
             )
             return
 
@@ -479,7 +486,7 @@ def show_invoice_preview_control(chat_id, uid, percentage=None, fixed_amount=Non
             "📊 Contrôle cumulatif du projet\n\n"
             f"Contrat : {status['contract']:,.2f} $\n"
             f"Déjà facturé avant cette facture : {status['billed']:,.2f} $\n"
-            f"Cette facture : {new_subtotal:,.2f} $\n"
+            f"Part contractuelle de cette facture : {new_subtotal:,.2f} $\n"
             f"Cumul après cette facture : {after:,.2f} $ ({pct_after:.1f} %)\n"
             f"Reste après cette facture : {max(remaining_after, 0):,.2f} $",
         )

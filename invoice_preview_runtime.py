@@ -1,4 +1,5 @@
 import io
+import invoice_fees
 import logging
 from datetime import datetime
 
@@ -188,7 +189,9 @@ def show_invoice_preview_pdf(chat_id, uid, percentage=None, fixed_amount=None):
 
     try:
         values = legacy.invoice_values(data.get('price') or 0, percentage, fixed_amount)
-        data['pending_invoice'] = {
+        data['pending_invoice'] = None
+        data.pop('fee_key', None)
+        pending = {
             'percentage': percentage,
             'fixed_amount': fixed_amount,
             'contract_price': str(values['contract']),
@@ -217,6 +220,10 @@ def show_invoice_preview_pdf(chat_id, uid, percentage=None, fixed_amount=None):
             f"🧾 Aperçu PDF — numéro proposé {int(preview_number):03d}. Rien n'a encore été envoyé.",
         )
 
+        data['pending_invoice'] = pending
+        data['fee_base'] = pending.copy()
+        fee_rows = invoice_fees.buttons(data)
+        legacy.save_user_data()
         quantity = (
             f"{float(percentage):g} % du contrat"
             if percentage is not None else "Montant fixe"
@@ -246,7 +253,7 @@ def show_invoice_preview_pdf(chat_id, uid, percentage=None, fixed_amount=None):
             f"{warning}\n\n"
             "Si tout est correct, confirmez l'envoi. Le numéro sera revérifié au moment de l'émission.",
             [
-                [{'text': '✅ Confirmer et envoyer', 'callback_data': 'invoice_confirm'}],
+                *fee_rows,
                 [{'text': '✏️ Bon de commande', 'callback_data': 'invoice_po_edit'}],
                 [{'text': '✏️ Modifier', 'callback_data': 'invoice_start'}],
                 [{'text': '❌ Annuler', 'callback_data': 'invoice_cancel'}],
