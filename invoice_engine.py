@@ -312,7 +312,9 @@ def generate_invoice_pdf(data, invoice_number, percentage=None, fixed_amount=Non
     ]
     for fee in fees:
         price = f"$ {Decimal(fee['amount']):,.2f}"
-        detail = f"<b>{escape(fee['title'])}</b><br/>{escape(fee['description'])}"
+        detail = f"<b>{escape(fee['title'])}</b>"
+        if fee['description'] != fee['title']:
+            detail += f"<br/>{escape(fee['description'])}"
         table_data.insert(-1, [Paragraph("1", normal), Paragraph(detail, normal),
                                Paragraph("GQ" if fee["taxable"] else "-", normal),
                                Paragraph(price, right), Paragraph(price, right)])

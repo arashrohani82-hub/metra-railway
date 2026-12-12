@@ -28,14 +28,12 @@ class InvoiceFeeTest(unittest.TestCase):
 
         preview(1, '1')
         stale = action('send')
-        for command, title, amount, tax in [('add', 'Relevé', '999', 'tax'),
-                                            ('edit0', '=', '1000,00', 'tax'),
-                                            ('add', 'Autre', '75', 'none')]:
+        for command, value in [('add', 'Drainage & nivellement | 999'),
+                               ('edit0', 'Drainage & nivellement | 1000,00'),
+                               ('add', 'Autre service | 75 | sans taxes')]:
             run(action(command))
             self.assertIsNone(d['pending_invoice'])
-            for text in (title, 'Drainage & nivellement', amount):
-                run(dict(message=dict(msg, text=text)))
-            run(action(tax))
+            run(dict(message=dict(msg, text=value)))
         run(stale)
         self.assertEqual(generate_invoice_pdf(d, 1, 75)[1]['total'], 4242.84)
         run(action('del1'))

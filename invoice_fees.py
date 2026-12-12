@@ -94,41 +94,33 @@ def _handle(update, bot, preview):
     d['pending_invoice'] = None
     if action == 'add' or action.startswith('edit'):
         i = len(items) if action == 'add' else int(action[4:])
-        d['fee_edit'] = dict(index=i, step='title')
-        return say('Type de frais (ex. Relevé topographique)' +
-                   (' (= pour conserver)\nActuel — ' + items[i]['title'] if i < len(items) else ''))
+        d['fee_edit'] = dict(index=i)
+        return say('Envoyez en un seul message : description | montant avant taxes\n\n'
+                   'Exemple : Relevé topographique du terrain | 1000\n\n'
+                   'La TPS et la TVQ sont ajoutées. Pour des frais sans taxes, '
+                   'ajoutez « | sans taxes » à la fin.' +
+                   (f"\n\nActuel : {items[i]['description']} | {items[i]['amount']}" if i < len(items) else ''))
     if action.startswith('del'):
         items.pop(int(action[3:]))
     elif action != 'back':
         if not draft:
             return True
-        step = draft['step']
         i = draft['index']
-        old = items[i] if i < len(items) else {}
-        if step in ('title', 'description'):
-            if text == '=' and old:
-                text = old[step]
-            limit = 80 if step == 'title' else 500
-            if not text or len(text) > limit or re.search(r'service\s+hors\s+mandat|sous[- ]?total\s*:', text, re.I):
-                return say(f'Texte invalide ou libellé réservé. Maximum {limit} caractères.')
-            draft[step] = ' '.join(text.split())
-            if step == 'title':
-                draft['step'] = 'description'
-                return say('Description à imprimer sur la facture' +
-                           (' (= pour conserver)\n' + old['description'] if old else ''))
-            draft['step'] = 'amount'
-            return say('Montant convenu avant taxes (ex. 1000,00)' +
-                       ('\nActuel — ' + old['amount'] if old else ''))
-        if step == 'amount':
-            amount = text.replace(',', '.')
-            if not re.fullmatch(r'[0-9]{1,7}(?:[.][0-9]{1,2})?', amount) or Decimal(amount) <= 0:
-                return say('Entrez un montant positif, par exemple 1000,00.')
-            draft.update(amount=amount, step='tax')
-            return say('Taxes applicables aux frais ?', [('TPS + TVQ', 'tax'), ('Sans taxes', 'none')])
-        if action not in ('tax', 'none'):
-            return say('Choisissez les taxes.', [('TPS + TVQ', 'tax'), ('Sans taxes', 'none')])
-        fee = {k: draft[k] for k in ('title', 'description', 'amount')}
-        fee['taxable'] = action == 'tax'
+        parts = [part.strip() for part in text.split('|')]
+        taxable = True
+        if len(parts) == 3 and parts[-1].casefold() == 'sans taxes':
+            taxable = False
+            parts.pop()
+        if len(parts) != 2:
+            return say('Format attendu : Relevé topographique du terrain | 1000')
+        description, amount = parts
+        amount = amount.replace(' ', '').replace(',', '.')
+        if (not description or len(description) > 500 or
+                re.search(r'service\s+hors\s+mandat|sous[- ]?total\s*:', description, re.I) or
+                not re.fullmatch(r'[0-9]{1,7}(?:[.][0-9]{1,2})?', amount) or Decimal(amount) <= 0):
+            return say('Vérifiez la description et le montant. Exemple : Relevé topographique | 1000')
+        fee = dict(title=description[:80], description=description,
+                   amount=amount, taxable=taxable)
         items[i:i+1] = [fee]
     d.pop('fee_edit', None)
     d.pop('fee_key', None)
