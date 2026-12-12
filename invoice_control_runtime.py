@@ -37,6 +37,21 @@ def show_billing_address(chat_id, uid):
 
 def handle_billing_address(update):
     """Intercept billing edits before department/offer text routing."""
+    cb = update.get('callback_query') or {}
+    if cb.get('data') == 'invoice_fees_help':
+        actor = (cb.get('from') or {}).get('id')
+        chat_id = ((cb.get('message') or {}).get('chat') or {}).get('id')
+        if actor not in legacy.ALLOWED_USERS:
+            legacy.tg(chat_id, '⛔ Ce bot est privé.')
+            return True
+        legacy.tg(chat_id,
+                  '➕ Frais supplémentaires\n\nSélectionnez d’abord la part du contrat à facturer. '
+                  'Pour ce projet, choisissez 75 % (2 625 $). Après la confirmation du bon de commande, '
+                  'le bouton « Ajouter des frais supplémentaires » apparaîtra sous l’aperçu PDF. '
+                  'Vous pourrez inscrire le relevé topographique de 1 000 $ et sa description.',
+                  [[{'text': '75 % du contrat', 'callback_data': 'invoice_pct:75'}],
+                   [{'text': '💵 Autre montant du contrat', 'callback_data': 'invoice_fixed'}]])
+        return True
     if invoice_fees.handle(update, legacy, show_invoice_preview_control):
         return True
     if handle_purchase_order(update):
@@ -408,7 +423,8 @@ def show_invoice_options_control(chat_id, uid):
         f"📤 Déjà facturé : {status['billed']:,.2f} $ ({status['percent']:g} %)\n"
         f"💰 Reste à facturer : {status['remaining']:,.2f} $\n\n"
         f"{receipts}\n\n"
-        "Quel pourcentage du contrat voulez-vous facturer maintenant ?",
+        "Quel pourcentage du contrat voulez-vous facturer maintenant ?\n\n"
+        "Pour ajouter des frais distincts, sélectionnez d’abord la part du contrat.",
         [
             [
                 {'text': '25 %', 'callback_data': 'invoice_pct:25'},
@@ -420,6 +436,7 @@ def show_invoice_options_control(chat_id, uid):
             ],
             [{'text': '📊 Autre pourcentage', 'callback_data': 'invoice_pct_other'}],
             [{'text': '💵 Montant fixe', 'callback_data': 'invoice_fixed'}],
+            [{'text': '➕ Frais supplémentaires', 'callback_data': 'invoice_fees_help'}],
             [{'text': '💳 Réception d’un paiement / reçu', 'callback_data': 'pay_start'}],
             [{'text': '❌ Annuler', 'callback_data': 'invoice_cancel'}],
         ],
