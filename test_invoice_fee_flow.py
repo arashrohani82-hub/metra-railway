@@ -5,7 +5,8 @@ from invoice_engine import generate_invoice_pdf
 
 class FeeFlowTest(unittest.TestCase):
     def test_yes_and_no(self):
-        d = {'project_folder': 'P26-123', 'price': 3500}
+        d = {'project_folder': 'P26-123', 'price': 3500,
+             'invoice_issued_at': '2026-12-01T10:00:00', 'invoice_number': 99}
         messages = []
         previews = []
         bot = SimpleNamespace(ALLOWED_USERS=[1], user_data={'1': d},

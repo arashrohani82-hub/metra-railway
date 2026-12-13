@@ -50,7 +50,7 @@ def handle(update, bot, continue_invoice):
         else:
             fixed = candidate
     if percentage is not None or fixed is not None:
-        if not data.get('project_folder') or data.get('invoice_issued_at'):
+        if not data.get('project_folder'):
             return False
         if percentage is not None and not 0 < percentage <= 100:
             bot.tg(chat, 'Entrez un pourcentage entre 0 et 100.')

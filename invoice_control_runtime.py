@@ -365,6 +365,11 @@ def show_invoice_options_control(chat_id, uid):
 
     for field in ('fee_edit', 'invoice_fees', 'fee_key', 'fee_base', 'initial_fee'):
         data.pop(field, None)
+    # Historical invoices are counted from the archive. These fields describe
+    # the preceding invoice and must not lock a new billing session.
+    for field in ('invoice_issued_at', 'invoice_number', 'invoice_filename',
+                  'invoice_subtotal', 'invoice_total', 'invoice_due_date'):
+        data.pop(field, None)
     if not data.get('project_address'):
         data['project_address'] = data.get('addr') or data.get('address') or ''
     if data.get('project_address'):
