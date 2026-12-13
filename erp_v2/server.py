@@ -1,7 +1,11 @@
 import os
+import base64
+import binascii
+import secrets
 from pathlib import Path
 import psycopg
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import Response
 import uvicorn
 if os.environ.get("ERP_MODE") != "sandbox":
     raise RuntimeError("Sandbox mode required")
@@ -26,6 +30,33 @@ with psycopg.connect(url, autocommit=True) as conn:
                 cur.executemany("INSERT INTO erp.receipt_snapshots VALUES (%s,%s,%s,%s,%s,%s,%s)",records)
         print(f"ERP receipt snapshot imported: {len(records)} rows",flush=True)
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+preview_user = os.environ["ERP_PREVIEW_USER"]
+preview_password = os.environ["ERP_PREVIEW_PASSWORD"]
+if not preview_user or len(preview_password) < 24:
+    raise RuntimeError("Preview credentials must be configured before exposing this service")
+
+@app.middleware("http")
+async def protect_preview(request: Request, call_next):
+    # Railway's healthcheck contains no project data and must work without auth.
+    if request.url.path != "/health":
+        header = request.headers.get("authorization", "")
+        try:
+            scheme, encoded = header.split(" ", 1)
+            decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
+            username, password = decoded.split(":", 1)
+            authorized = (scheme.lower() == "basic"
+                          and secrets.compare_digest(username, preview_user)
+                          and secrets.compare_digest(password, preview_password))
+        except (ValueError, UnicodeError, binascii.Error):
+            authorized = False
+        if not authorized:
+            return Response(status_code=401, headers={
+                "WWW-Authenticate": 'Basic realm="Metra ERP V2 Preview"',
+                "Cache-Control": "no-store"})
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Robots-Tag"] = "noindex, nofollow"
+    return response
 @app.get("/health")
 def health():
     with psycopg.connect(url) as conn:
@@ -54,7 +85,9 @@ def dashboard():
         rows=conn.execute("SELECT project_code,source_rows,reported_contract,reported_uncollected_contract FROM erp.snapshot_reconciliation ORDER BY project_code").fetchall()
     def cell(v): return escape(str(v)) if v is not None else "—"
     body="".join("<tr>"+"".join("<td>"+cell(v)+"</td>" for v in row)+"</tr>" for row in rows)
-    return """<!doctype html><html><meta charset="utf-8"><title>Metra ERP V2</title><style>body{font:16px system-ui;margin:32px;color:#183044}table{border-collapse:collapse;width:100%}td,th{padding:10px;border-bottom:1px solid #ddd;text-align:left}small{color:#555}</style><h1>Metra ERP V2 — Sandbox</h1><p>Source snapshot only. Contract balances are not verified invoice receivables.</p><p>Projects: """+cell(s["project_count"])+""" | Duplicate codes: """+cell(s["duplicate_codes"])+"""</p><table><thead><tr><th>Project</th><th>Source rows</th><th>Contract CAD</th><th>Reported uncollected CAD</th></tr></thead><tbody>"""+body+"</tbody></table></html>"
+    return """<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Metra ERP V2 · Aperçu privé</title><style>
+    :root{font:16px system-ui,sans-serif;color:#21324b;background:#f5f7fb}*{box-sizing:border-box}body{margin:0}header{background:#152b48;color:white;padding:22px max(24px,calc((100vw - 1100px)/2));display:flex;justify-content:space-between;align-items:center;gap:12px}header strong{font-size:1.3rem}header span{background:#e59b43;color:#182538;padding:7px 11px;border-radius:22px;font-size:.8rem;font-weight:700}main{max-width:1100px;margin:36px auto;padding:0 20px}h1{font-size:1.9rem;margin:0 0 8px}p{line-height:1.5}.muted{color:#62718a}.notice{padding:14px 18px;background:#fff1d9;border-left:4px solid #de922f;border-radius:8px;margin:26px 0}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(205px,1fr));gap:14px;margin:28px 0}.card{background:white;border:1px solid #e3e9f1;border-radius:12px;padding:20px}.card b{display:block;font-size:1.5rem;margin-top:8px}.table-wrap{overflow-x:auto;background:white;border:1px solid #e3e9f1;border-radius:12px}table{border-collapse:collapse;width:100%;min-width:680px}th,td{padding:14px;text-align:left;border-bottom:1px solid #edf0f5}th{background:#eaf0f8;font-size:.85rem}tr:last-child td{border-bottom:0}a{color:#145aa3}footer{color:#62718a;margin:24px 0;font-size:.85rem}
+    </style><header><strong>Metra Consultation · ERP V2</strong><span>APERÇU PRIVÉ</span></header><main><h1>Vue des projets</h1><p class="muted">État du prototype et rapprochement des données importées.</p><div class="notice">Données de démonstration importées depuis un instantané. Les soldes déclarés ne constituent pas des comptes clients vérifiés.</div><section class="cards"><div class="card">Projets importés<b>"""+cell(s["project_count"])+"""</b></div><div class="card">Codes dupliqués<b>"""+cell(s["duplicate_codes"])+"""</b></div><div class="card">Contrats déclarés (CAD)<b>"""+cell(s["reported_contract_cad"])+"""</b></div><div class="card">Solde déclaré (CAD)<b>"""+cell(s["reported_uncollected_contract_cad"])+"""</b></div></section><h2>Liste des projets</h2><div class="table-wrap"><table><thead><tr><th>Projet</th><th>Lignes sources</th><th>Contrat déclaré (CAD)</th><th>Solde déclaré (CAD)</th></tr></thead><tbody>"""+body+"""</tbody></table></div><footer>Prototype en lecture seule. Aucun changement aux dossiers ni aux factures depuis cette page.</footer></main></html>"""
 
 if __name__ == "__main__":
     uvicorn.run(app,host="0.0.0.0",port=int(os.environ.get("PORT","8080")))
