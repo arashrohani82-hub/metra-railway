@@ -60,6 +60,10 @@ def handle(update, bot, continue_invoice):
             return True
         data['waiting_invoice_percentage'] = False
         data['waiting_invoice_amount'] = False
+        data['pending_invoice'] = None
+        data.pop('fee_key', None)
+        data.pop('fee_base', None)
+        data.pop('fee_edit', None)
         data['initial_fee'] = dict(project=data['project_folder'], percentage=percentage,
                                    fixed_amount=fixed, step='yes_no')
         data['invoice_fees'] = []
