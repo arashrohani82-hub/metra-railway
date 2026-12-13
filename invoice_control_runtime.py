@@ -186,6 +186,14 @@ def _project_token(data):
     return match.group(0).upper() if match else text.strip().upper()
 
 
+def _could_be_project_invoice(filename, project_code):
+    """Only parse other project PDFs when the filename lacks a project code."""
+    if not re.match(r'^P\d{2}-\d{3}', project_code, re.I):
+        return True
+    match = re.search(r'P\d{2}-\d{3}(?!\d)', filename, re.I)
+    return not match or match.group(0).upper() == project_code[:7]
+
+
 def _download_onedrive_file(token, owner, relative_path):
     owner_q = urllib.parse.quote(owner, safe='')
     path_q = urllib.parse.quote(relative_path, safe='/')
@@ -239,7 +247,7 @@ def project_billed_total(data):
 
     for item in items:
         name = str(item.get('name') or '')
-        if not name.lower().endswith('.pdf'):
+        if not name.lower().endswith('.pdf') or not _could_be_project_invoice(name, token_key):
             continue
         try:
             content = _download_onedrive_file(token, owner, f'{root}/{name}')
