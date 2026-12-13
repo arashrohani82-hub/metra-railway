@@ -2,10 +2,14 @@ import os
 import base64
 import binascii
 import secrets
+import hashlib
+import hmac
+import time
+from urllib.parse import parse_qs
 from pathlib import Path
 import psycopg
 from fastapi import FastAPI, Request
-from fastapi.responses import Response
+from fastapi.responses import Response, HTMLResponse, RedirectResponse
 import uvicorn
 if os.environ.get("ERP_MODE") != "sandbox":
     raise RuntimeError("Sandbox mode required")
@@ -35,10 +39,26 @@ preview_password = os.environ["ERP_PREVIEW_PASSWORD"]
 if not preview_user or len(preview_password) < 24:
     raise RuntimeError("Preview credentials must be configured before exposing this service")
 
+def login_page(error=False):
+    warning = '<p role="alert" class="error">Mot de passe incorrect. Réessayez.</p>' if error else ''
+    return HTMLResponse('''<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connexion · Metra ERP V2</title><style>
+    body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f4f7fb;color:#1c304b;font:16px system-ui,sans-serif;padding:20px}main{width:min(100%,420px);background:#fff;padding:30px;border-radius:16px;box-shadow:0 12px 35px #1d3c5a22}h1{font-size:1.5rem;margin:0 0 9px}p{color:#61708a;line-height:1.5}label{display:block;font-weight:600;margin:24px 0 8px}input,button{box-sizing:border-box;width:100%;font:inherit;padding:13px;border-radius:9px}input{border:1px solid #a9b7ca}button{border:0;background:#1c5fa3;color:white;font-weight:700;margin-top:16px}.error{color:#a12222}
+    </style><main><h1>Metra ERP V2</h1><p>Aperçu privé des projets. Entrez le mot de passe qui vous a été transmis.</p>'''+warning+'''<form method="post" action="/login"><label for="password">Mot de passe</label><input id="password" name="password" type="password" autocomplete="current-password" required autofocus><button type="submit">Ouvrir l’aperçu</button></form></main></html>''', headers={"Cache-Control":"no-store","X-Robots-Tag":"noindex, nofollow"})
+
+def session_valid(value):
+    try:
+        expiration, nonce, signature = value.split(".", 2)
+        if int(expiration) <= time.time() or len(nonce) != 24:
+            return False
+        expected = hmac.new(preview_password.encode(), f"{expiration}.{nonce}".encode(), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, signature)
+    except (ValueError, AttributeError):
+        return False
+
 @app.middleware("http")
 async def protect_preview(request: Request, call_next):
     # Railway's healthcheck contains no project data and must work without auth.
-    if request.url.path != "/health":
+    if request.url.path not in ("/health", "/login"):
         header = request.headers.get("authorization", "")
         try:
             scheme, encoded = header.split(" ", 1)
@@ -49,13 +69,32 @@ async def protect_preview(request: Request, call_next):
                           and secrets.compare_digest(password, preview_password))
         except (ValueError, UnicodeError, binascii.Error):
             authorized = False
+        authorized = authorized or session_valid(request.cookies.get("erp_preview", ""))
         if not authorized:
-            return Response(status_code=401, headers={
-                "WWW-Authenticate": 'Basic realm="Metra ERP V2 Preview"',
-                "Cache-Control": "no-store"})
+            return login_page() if request.url.path == "/" else Response(status_code=401,
+                headers={"Cache-Control": "no-store"})
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Robots-Tag"] = "noindex, nofollow"
+    return response
+
+@app.post("/login")
+async def login(request: Request):
+    if int(request.headers.get("content-length", "0") or 0) > 1024:
+        return Response(status_code=413)
+    body = await request.body()
+    if len(body) > 1024:
+        return Response(status_code=413)
+    password = parse_qs(body.decode("utf-8", errors="replace")).get("password", [""])[0]
+    if not secrets.compare_digest(password, preview_password):
+        return login_page(error=True)
+    expiration = str(int(time.time()) + 8 * 3600)
+    nonce = secrets.token_hex(12)
+    signature = hmac.new(preview_password.encode(), f"{expiration}.{nonce}".encode(), hashlib.sha256).hexdigest()
+    response = RedirectResponse("/", status_code=303)
+    response.set_cookie("erp_preview", f"{expiration}.{nonce}.{signature}", max_age=8*3600,
+                        httponly=True, secure=True, samesite="lax")
+    response.headers["Cache-Control"] = "no-store"
     return response
 @app.get("/health")
 def health():
@@ -76,7 +115,6 @@ def receipt_summary():
     with psycopg.connect(url) as conn:
         rows=conn.execute("SELECT invoice_number,receipt_count,received,source_invoice_total,source_balance FROM erp.receipt_reconciliation ORDER BY invoice_number").fetchall()
     return {"verified_dispatch":False,"rows":[dict(zip(["invoice","receipts","received","source_total","source_balance"],[str(v) if v is not None else None for v in r])) for r in rows]}
-from fastapi.responses import HTMLResponse
 from html import escape
 @app.get("/",response_class=HTMLResponse)
 def dashboard():
