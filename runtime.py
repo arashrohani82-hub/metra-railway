@@ -313,6 +313,22 @@ def extract(data,name):
             return json.loads(proc.stdout)
         except Exception: return dict(status='empty',pages=[])
 
+SUBFOLDERS = {"STR":["Concrete","Steel","Wood & Masonry","Foundations","Retaining Walls","Structural Reinforcement","Shoring","Balconies & Terraces","Green Roofs","Other"],"CIV":["Drainage & Stormwater","Grading","Municipal Servicing","Roads & Parking","Other"],"GEO":["Site Investigations & Reports","Foundations & Bearing Capacity","Slope Stability & Retaining Walls","Groundwater & Drainage","Laboratory Testing & Soil Properties","Other"],"ARC":["Architectural Plans","Building Code & Permits","Accessibility","Other"],"ENV":["Facade & Masonry","Roofing & Waterproofing","Windows & Curtain Walls","Other"],"REG":["Building Codes","Municipal Requirements","Standards","Other"],"SPEC":["Technical Data Sheets","Specifications","Cost & Estimation","Other"],"REF":["Tender Documents","Typical Details","Reports & Expertise","Other"]}
+def choose_subfolder(cat, name, info):
+    text = clean(name + ' ' + ' '.join(t[:1200] for _,t in info.get('pages',[])[:5]))
+    rules = {
+        'STR': [('Green Roofs',r'toit vegetalis|green roof'),('Retaining Walls',r'mur de soutenement|retaining wall'),('Balconies & Terraces',r'balcon|terrasse'),('Shoring',r'etaiement|shoring'),('Foundations',r'fondation|foundation'),('Wood & Masonry',r'maconnerie|masonry|wood|bois'),('Steel',r'acier|steel'),('Concrete',r'beton|concrete'),('Structural Reinforcement',r'renforcement|renforcement')],
+        'CIV': [('Drainage & Stormwater',r'drain|pluvial|stormwater|ruissellement'),('Municipal Servicing',r'aqueduc|egout|sewer'),('Roads & Parking',r'stationnement|parking|voirie'),('Grading',r'nivellement|grading')],
+        'GEO': [('Slope Stability & Retaining Walls',r'stabilite de talus|slope stability|mur de soutenement'),('Groundwater & Drainage',r'nappes? phreatique|groundwater|hydrogeolog'),('Laboratory Testing & Soil Properties',r'essais? de laboratoire|laboratory testing'),('Foundations & Bearing Capacity',r'capacite portante|bearing capacity')],
+        'ARC': [('Accessibility',r'accessibilite|accessibility'),('Building Code & Permits',r'permis|building code'),('Architectural Plans',r'plan|drawing')],
+        'ENV': [('Roofing & Waterproofing',r'toiture|roofing|etancheite'),('Windows & Curtain Walls',r'fenetre|curtain wall|mur rideau'),('Facade & Masonry',r'facade|masonry')],
+        'REG': [('Municipal Requirements',r'municipal|ville de|urbanisme'),('Building Codes',r'code de construction|building code'),('Standards',r'csa|norme|standard')],
+        'SPEC': [('Technical Data Sheets',r'fiche technique|datasheet|product data'),('Cost & Estimation',r'estimation|estimate|cout'),('Specifications',r'devis|specification')],
+        'REF': [('Tender Documents',r'appel d.offres|tender'),('Typical Details',r'detail|typical'),('Reports & Expertise',r'rapport|report|expertise')]}
+    if cat == 'GEO' and re.search(r'rapport geotechnique|geotechnical report|rapport de sol',clean(name)):
+        return 'Site Investigations & Reports'
+    return next((folder for folder,pattern in rules.get(cat,[]) if re.search(pattern,text)), 'Site Investigations & Reports' if cat == 'GEO' else 'Other')
+
 def install(app, ods):
     key = os.environ.get('METRA_LIBRARY_KEY')
     if not key:
@@ -322,6 +338,7 @@ def install(app, ods):
         con.execute('create table if not exists docs (digest text primary key, title text, url text, keywords text)')
         con.execute('create table if not exists library_pages(digest text,label text,raw text,body text)')
         con.execute('create index if not exists lib_doc on library_pages(digest)')
+        con.execute("update docs set url=replace(url, '/03%20-%20Geotechnical/GEO-7900b8c121c6efd6_', '/03%20-%20Geotechnical/Site%20Investigations%20%26%20Reports/GEO-7900b8c121c6efd6_') where digest like '7900b8c121c6efd6%'")
         return con
 
     @app.post('/library/v1/<op>')
@@ -400,7 +417,7 @@ def install(app, ods):
                 token = ods.graph_access_token()
                 owner = ods.EMAIL_SENDER
                 parent = ROOT
-                for folder in (LIB,CATS[cat]):
+                for folder in (LIB,CATS[cat],choose_subfolder(cat, original, info)):
                     ods.create_onedrive_folder(token,owner,parent,folder)
                     parent += '/'+folder
                 path = parent+'/'+title
