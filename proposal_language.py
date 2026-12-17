@@ -4,6 +4,8 @@ Machine identifiers, callbacks, storage paths and source drafts are never
 translated. Standard translations and reviewed dynamic translations are cached.
 """
 import copy
+import html
+from datetime import date
 import contextvars
 import io
 import json
@@ -243,8 +245,7 @@ def install(ods, departments):
     ods.generate_pdf = pdf
 
     def excel(data):
-        if language(data) != 'en':
-            return old_excel(data)
+        english = language(data) == 'en'
         buf = old_excel(copy.deepcopy(data))
         wb = openpyxl.load_workbook(buf)
         ws = wb['ODS']
@@ -276,25 +277,40 @@ def install(ods, departments):
             for cell in row:
                 if isinstance(cell.value, str):
                     cell.value = cell.value.replace('Métra Structure Inc.', ods.DISPLAY_BRAND).replace('MÉTRA STRUCTURE INC.', 'METRA CONSULTATION INC.').replace('info@metrastructure.ca', 'info@metraconsultation.ca')
-        # Identity/contact cells stay byte-for-byte; translate only their labels.
-        ws['B7'] = ods.normalize_client_name(data.get('name')) or 'To be completed'
-        ws['B8'] = 'Address: ' + (data.get('addr') or 'To be confirmed')
-        ws['B9'] = 'Phone: ' + (data.get('phone') or 'To be completed')
-        ws['B10'] = 'Email: ' + (data.get('email') or 'To be completed')
-        ws['I4'] = 'Project province: ' + PROVINCES.get(data.get('province'), 'To be confirmed')
-        skip = {'B2', 'B3', 'B4', 'B7', 'B8', 'B9', 'B10', 'B12', 'B31', 'B32', 'B33', 'B59', 'I4'}
-        cells = [c for row in ws for c in row if isinstance(c.value, str) and c.coordinate not in skip and not c.value.startswith('=') and c.value.strip()]
-        for cell, value in zip(cells, translate_many([c.value for c in cells], _protect(data))):
-            cell.value = value
-        for row in (18, 36, 47, 54, 55, 56):
+        # Replace both embedded legacy header images, preserving print anchors.
+        for index, image in enumerate(ws._images):
+            if image.anchor._from.row in (0, 29):
+                logo = openpyxl.drawing.image.Image(ods.LOGOS['metra'])
+                logo.anchor = image.anchor
+                ws._images[index] = logo
+        for key in ('J4', 'K47', 'L47', 'N47'):
+            ws[key].value = None
+        ws['D6'] = data.get('date') or date.today()
+        ws.merge_cells('B54:F54')
+        if not assumptions:
+            ws['B53'] = ''
+        if english:
+            # Identity/contact cells stay byte-for-byte; translate only their labels.
+            ws['B7'] = ods.normalize_client_name(data.get('name')) or 'To be completed'
+            ws['B8'] = 'Address: ' + (data.get('addr') or 'To be confirmed')
+            ws['B9'] = 'Phone: ' + (data.get('phone') or 'To be completed')
+            ws['B10'] = 'Email: ' + (data.get('email') or 'To be completed')
+            ws['I4'] = 'Project province: ' + PROVINCES.get(data.get('province'), 'To be confirmed')
+            skip = {'B2', 'B3', 'B4', 'B7', 'B8', 'B9', 'B10', 'B12', 'B31', 'B32', 'B33', 'B59', 'I4'}
+            cells = [c for row in ws for c in row if isinstance(c.value, str) and c.coordinate not in skip and not c.value.startswith('=') and c.value.strip()]
+            for cell, value in zip(cells, translate_many([c.value for c in cells], _protect(data))):
+                cell.value = value
+        else:
+            ws['B54'] = html.unescape(re.sub(r'</?(?:b|i)>', '', ws['B54'].value))
+        for row in (15, 18, 36, 47, 51, 54, 55, 56):
             cell = ws.cell(row, 2)
             alignment = copy.copy(cell.alignment)
             alignment.wrap_text = True
             cell.alignment = alignment
             # Keep all text editable and visible, including >3 selected items.
-            chars = 95 if row in (18, 36) else 75
+            chars = 50 if row == 47 else 83
             lines = sum(max(1, (len(line)+chars-1)//chars) for line in str(cell.value or '').splitlines())
-            ws.row_dimensions[row].height = max(ws.row_dimensions[row].height or 15, lines*13)
+            ws.row_dimensions[row].height = min(409, max(15, lines*14 + 4))
         out = io.BytesIO()
         wb.save(out)
         out.seek(0)
