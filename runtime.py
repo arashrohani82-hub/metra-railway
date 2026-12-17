@@ -244,7 +244,7 @@ ROOT = 'Metra Structure Inc'
 LIB = 'Metra Engineering Library'
 CATS = {'STR':'01 - Structural','CIV':'02 - Civil','GEO':'03 - Geotechnical',
         'ARC':'04 - Architecture','ENV':'05 - Envelope','REG':'06 - Regulations',
-        'SPEC':'07 - Specifications','REF':'08 - References'}
+        'SPEC':'07 - Specifications','REF':'08 - References','ESA':'09 - Environmental'}
 lock = threading.Lock()
 
 def norm(s):
@@ -253,6 +253,7 @@ def norm(s):
 
 # Each line is a small multilingual engineering vocabulary, not an external API.
 TOPICS = {
+ 'ESA':['environmental site assessment|evaluation environnementale de site|étude environnementale de site|phase i esa|phase 1 esa|phase ii esa|phase 2 esa','contaminated soil|sol contamine|contamination|remediation|decontamination'],
  'GEO':['geotechnique|geotechnical|ژئوتکنیک','forage|borehole|گمانه','capacite portante|bearing capacity|ظرفیت باربری','soil|sols|خاک','rock|roc|سنگ','slope stability|stabilite de talus|پایداری شیب','groundwater|nappe phreatique|آب زیرزمینی'],
  'CIV':['drainage|زهکشی','stormwater|eaux pluviales|آب باران','nivellement|grading|شیب بندی','ruissellement|runoff|رواناب','egout|sewer|فاضلاب','catch basin|puisard|کفشور','swmm'],
  'STR':['structural|structure|سازه','poutre|beam|تیر','steel|acier|فولاد','reinforced concrete|beton arme|بتن مسلح','colonne|column|ستون','mur porteur|load bearing wall|دیوار باربر','retaining wall|mur de soutenement|دیوار حائل','foundation|fondation|فونداسیون','armature|rebar|میلگرد'],
@@ -264,6 +265,8 @@ def clean(s):
     return ' '.join(re.findall(r'\w+',norm(s).replace('ي','ی').replace('ك','ک')))
 def classify_text(text):
     s=' '+clean(text[:180000])+' '
+    if re.search(r'\\b(phase (i|ii|1|2) esa|environmental site assessment|evaluation environnementale de site|etude environnementale de site|phase (i|ii|1|2) environmental)\\b',s[:12000]):
+        return 'ESA'
     scores={k:sum(min(6,s.count(' '+clean(w)+' '))*(2 if ' ' in w else 1)
                   for row in rows for w in row.split('|')) for k,rows in TOPICS.items()}
     return max(scores,key=scores.get) if any(scores.values()) else 'REF'
@@ -324,6 +327,7 @@ def choose_subfolder(cat, name, info):
         'ENV': [('Roofing & Waterproofing',r'toiture|roofing|etancheite'),('Windows & Curtain Walls',r'fenetre|curtain wall|mur rideau'),('Facade & Masonry',r'facade|masonry')],
         'REG': [('Municipal Requirements',r'municipal|ville de|urbanisme'),('Building Codes',r'code de construction|building code'),('Standards',r'csa|norme|standard')],
         'SPEC': [('Technical Data Sheets',r'fiche technique|datasheet|product data'),('Cost & Estimation',r'estimation|estimate|cout'),('Specifications',r'devis|specification')],
+        'ESA': [('Phase I Environmental Site Assessments',r'phase i esa|phase 1 esa|phase i environmental|phase 1 environmental'),('Phase II & Site Investigations',r'phase ii esa|phase 2 esa|phase ii environmental|phase 2 environmental'),('Contamination & Remediation',r'contamination|remediation|decontamination')],
         'REF': [('Tender Documents',r'appel d.offres|tender'),('Typical Details',r'detail|typical'),('Reports & Expertise',r'rapport|report|expertise')]}
     if cat == 'GEO' and re.search(r'rapport geotechnique|geotechnical report|rapport de sol',clean(name)):
         return 'Site Investigations & Reports'
@@ -338,6 +342,7 @@ def install(app, ods):
         con.execute('create table if not exists docs (digest text primary key, title text, url text, keywords text)')
         con.execute('create table if not exists library_pages(digest text,label text,raw text,body text)')
         con.execute('create index if not exists lib_doc on library_pages(digest)')
+        con.execute("update docs set title=replace(title,'STR-f395c5ea1e0fd8da_','ENV-f395c5ea1e0fd8da_'), url=replace(replace(url,'/01%20-%20Structural/Other/','/09%20-%20Environmental/Phase%20I%20Environmental%20Site%20Assessments/'),'STR-f395c5ea1e0fd8da_','ENV-f395c5ea1e0fd8da_') where digest like 'f395c5ea1e0fd8da%'")
         con.execute("update docs set url=replace(url, '/03%20-%20Geotechnical/GEO-7900b8c121c6efd6_', '/03%20-%20Geotechnical/Site%20Investigations%20%26%20Reports/GEO-7900b8c121c6efd6_') where digest like '7900b8c121c6efd6%'")
         return con
 
