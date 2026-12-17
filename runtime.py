@@ -250,6 +250,69 @@ lock = threading.Lock()
 def norm(s):
     return ''.join(c for c in unicodedata.normalize('NFD',s.casefold()) if not unicodedata.combining(c))
 
+
+# Each line is a small multilingual engineering vocabulary, not an external API.
+TOPICS = {
+ 'GEO':['geotechnique|geotechnical|ژئوتکنیک','forage|borehole|گمانه','capacite portante|bearing capacity|ظرفیت باربری','soil|sols|خاک','rock|roc|سنگ','slope stability|stabilite de talus|پایداری شیب','groundwater|nappe phreatique|آب زیرزمینی'],
+ 'CIV':['drainage|زهکشی','stormwater|eaux pluviales|آب باران','nivellement|grading|شیب بندی','ruissellement|runoff|رواناب','egout|sewer|فاضلاب','catch basin|puisard|کفشور','swmm'],
+ 'STR':['structural|structure|سازه','poutre|beam|تیر','steel|acier|فولاد','reinforced concrete|beton arme|بتن مسلح','colonne|column|ستون','mur porteur|load bearing wall|دیوار باربر','retaining wall|mur de soutenement|دیوار حائل','foundation|fondation|فونداسیون','armature|rebar|میلگرد'],
+ 'ARC':['architecture|architectural|معماری','plan etage|floor plan|پلان طبقه','amenagement interieur|interior design'],
+ 'ENV':['facade|نما','enveloppe|envelope|پوسته','etancheite|waterproofing|آب بندی','toiture|roofing|بام','mur rideau|curtain wall'],
+ 'REG':['reglement|regulation|مقررات','code de construction|building code|آیین نامه','municipal bylaw|reglement municipal'],
+ 'SPEC':['fiche technique|technical data sheet|دیتاشیت','devis technique|specifications|مشخصات فنی','product data|fiche produit']}
+def clean(s):
+    return ' '.join(re.findall(r'\w+',norm(s).replace('ي','ی').replace('ك','ک')))
+def classify_text(text):
+    s=' '+clean(text[:180000])+' '
+    scores={k:sum(min(6,s.count(' '+clean(w)+' '))*(2 if ' ' in w else 1)
+                  for row in rows for w in row.split('|')) for k,rows in TOPICS.items()}
+    return max(scores,key=scores.get) if any(scores.values()) else 'REF'
+
+def query_groups(query):
+    s=clean(query)
+    groups=[]
+    for row in sorted((r for rows in TOPICS.values() for r in rows),key=len,reverse=True):
+        words=[clean(w) for w in row.split('|')]
+        for w in words:
+            if ' '+w+' ' in ' '+s+' ':
+                groups.append(words)
+                s=(' '+s+' ').replace(' '+w+' ',' ').strip()
+                break
+    return (groups+[[w] for w in s.split()])[:12]
+
+def lookup(con,q):
+    groups=query_groups(q)
+    if not groups:
+        return [[a,b,'',''] for a,b in con.execute('select title,url from docs order by rowid desc limit 8')]
+    result={}
+    for digest,title,url,kw in con.execute('select digest,title,url,keywords from docs order by rowid desc'):
+        meta=clean(kw)
+        missing=[g for g in groups if not any(w in meta for w in g)]
+        if not missing: result[digest]=[title,url,'','']
+        if len(result)>=8: break
+        for label,raw,body in con.execute('select label,raw,body from library_pages where digest=? order by rowid',(digest,)):
+            if not all(any(w in body for w in g) for g in missing): continue
+            match=next((w for g in (missing or groups) for w in g if w in body),None)
+            if match:
+                off=max(0,body.find(match)-55)
+                result[digest]=[title,url,label,raw[off:off+175]]
+                break
+        if len(result)>=8: break
+    return list(result.values())
+
+import subprocess, sys, json
+reader_lock=threading.Semaphore(2)
+def extract(data,name):
+    ext=os.path.splitext(name)[1].lower().lstrip('.')[:10]
+    with reader_lock:
+        try:
+            proc=subprocess.run([sys.executable,os.path.join(os.path.dirname(__file__),'library_reader.py'),ext],
+                env={'PATH':os.environ['PATH'],'LANG':'C.UTF-8','OMP_THREAD_LIMIT':'1','OPENBLAS_NUM_THREADS':'1',
+                     **{k:os.environ[k] for k in ('LD_LIBRARY_PATH','TESSDATA_PREFIX') if k in os.environ}},
+                input=data,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=46,check=True)
+            return json.loads(proc.stdout)
+        except Exception: return dict(status='empty',pages=[])
+
 def install(app, ods):
     key = os.environ.get('METRA_LIBRARY_KEY')
     if not key:
@@ -257,6 +320,8 @@ def install(app, ods):
     def db():
         con = sqlite3.connect(os.path.join(ods.DATA_DIR,'engineering_library.sqlite'),timeout=20)
         con.execute('create table if not exists docs (digest text primary key, title text, url text, keywords text)')
+        con.execute('create table if not exists library_pages(digest text,label text,raw text,body text)')
+        con.execute('create index if not exists lib_doc on library_pages(digest)')
         return con
 
     @app.post('/library/v1/<op>')
@@ -273,6 +338,17 @@ def install(app, ods):
             out = io.BytesIO()
             bg.save(out,'JPEG',quality=95)
             return out.getvalue(),200,{'Content-Type':'image/jpeg'}
+        if op=='reader':
+            import io
+            from PIL import Image,ImageDraw,ImageFont
+            import reportlab
+            img=Image.new('RGB',(900,180),'white')
+            font=ImageFont.truetype(os.path.join(os.path.dirname(reportlab.__file__),'fonts','Vera.ttf'),48)
+            ImageDraw.Draw(img).text((30,45),'Geotechnical borehole test',font=font,fill='black')
+            b=io.BytesIO()
+            img.save(b,'PDF')
+            out=extract(b.getvalue(),'sample.pdf')
+            return jsonify(ok=classify_text(' '.join(t for _,t in out['pages']))=='GEO')
         if op == 'probe':
             con = db()
             con.close()
@@ -284,20 +360,23 @@ def install(app, ods):
         if op == 'auth':
             return jsonify(ok=True)
         if op == 'search':
-            terms = norm(request.args.get('q','')[:180]).split()[:12]
-            con = db()
+            con=db()
             try:
-                sql = 'select title,url from docs where '+(' and '.join(['instr(keywords,?)>0']*len(terms)) or '1')+' order by rowid desc limit 8'
-                return jsonify(items=con.execute(sql,terms).fetchall())
+                hits=lookup(con,request.args.get('q','')[:180])
+                return jsonify(items=[r[:2] for r in hits],hits=hits)
             finally:
                 con.close()
-        if op != 'save' or request.args.get('cat') not in CATS or not 0 < (request.content_length or 0) <= 20000000:
+        if (op != 'analyze' and (op != 'save' or request.args.get('cat') not in CATS)) or not 0 < (request.content_length or 0) <= 20000000:
             return '',400
-        cat = request.args['cat']
+        cat = request.args.get('cat')
         original = request.args.get('name','')[:200]
         note = request.args.get('note','')[:500]
         data = request.get_data()
         digest = hashlib.sha256(data).hexdigest()
+        info=extract(data,original)
+        if op=='analyze':
+            body=' '.join(t for _,t in info['pages'])
+            return jsonify(cat=classify_text(body+' '+original+' '+note),status=info['status'],count=len(info['pages']))
         name = re.sub(r'[^\w .()-]','_',original).strip(' .') or 'document'
         stem, ext = os.path.splitext(name)
         ref = re.search(r'\bODS\d{2}-\d{3,5}(?:-[A-Z0-9]{2,8}){0,3}',note.upper())
@@ -306,8 +385,14 @@ def install(app, ods):
             con = db()
             try:
                 hit = con.execute('select title,url from docs where digest=?',(digest,)).fetchone()
+                def index_pages():
+                    con.executemany('insert into library_pages values(?,?,?,?)',
+                        ((digest,label,raw,clean(raw)) for label,raw in info['pages']))
                 if hit:
-                    return jsonify(title=hit[0],url=hit[1],duplicate=True)
+                    if not con.execute('select 1 from library_pages where digest=?',(digest,)).fetchone():
+                        index_pages()
+                        con.commit()
+                    return jsonify(title=hit[0],url=hit[1],duplicate=True,status=info['status'])
                 token = ods.graph_access_token()
                 owner = ods.EMAIL_SENDER
                 parent = ROOT
@@ -330,8 +415,9 @@ def install(app, ods):
                 if item.get('size') != len(data) or not item.get('webUrl','').startswith('https://'):
                     return '',502
                 con.execute('insert into docs values(?,?,?,?)',(digest,title,item['webUrl'],norm(' '.join((title,original,note,CATS[cat])))))
+                index_pages()
                 con.commit()
-                return jsonify(title=title,url=item['webUrl'],duplicate=False)
+                return jsonify(status=info["status"],title=title,url=item['webUrl'],duplicate=False)
             finally:
                 con.close()
 
