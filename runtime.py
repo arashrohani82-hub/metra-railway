@@ -232,3 +232,107 @@ def _repair_pending_ods_list():
 
 threading.Thread(target=_repair_pending_ods_list, name='ods-list-reconciliation', daemon=True).start()
 
+
+
+"""Restricted Telegram library gateway. No changes to proposal workflows."""
+import hashlib, hmac, os, re, sqlite3, threading, unicodedata
+from urllib.parse import quote
+from flask import request, jsonify
+import requests
+
+ROOT = 'Metra Structure Inc'
+LIB = 'Metra Engineering Library'
+CATS = {'STR':'01 - Structural','CIV':'02 - Civil','GEO':'03 - Geotechnical',
+        'ARC':'04 - Architecture','ENV':'05 - Envelope','REG':'06 - Regulations',
+        'SPEC':'07 - Specifications','REF':'08 - References'}
+lock = threading.Lock()
+
+def norm(s):
+    return ''.join(c for c in unicodedata.normalize('NFD',s.casefold()) if not unicodedata.combining(c))
+
+def install(app, ods):
+    key = os.environ.get('METRA_LIBRARY_KEY')
+    if not key:
+        return
+    def db():
+        con = sqlite3.connect(os.path.join(ods.DATA_DIR,'engineering_library.sqlite'),timeout=20)
+        con.execute('create table if not exists docs (digest text primary key, title text, url text, keywords text)')
+        return con
+
+    @app.post('/library/v1/<op>')
+    def library(op):
+        if not hmac.compare_digest(request.headers.get('Authorization','').encode(), ('Bearer '+key).encode()):
+            return '',403
+        if op == 'logo':
+            import io
+            from PIL import Image
+            img = Image.open(ods.LOGOS['metra']).convert('RGBA')
+            img.thumbnail((440,440))
+            bg = Image.new('RGB',(512,512),'white')
+            bg.paste(img,((512-img.width)//2,(512-img.height)//2),img)
+            out = io.BytesIO()
+            bg.save(out,'JPEG',quality=95)
+            return out.getvalue(),200,{'Content-Type':'image/jpeg'}
+        if op == 'probe':
+            con = db()
+            con.close()
+            root = ods.get_onedrive_item(ods.graph_access_token(),ods.EMAIL_SENDER,ROOT)
+            return jsonify(ok=bool(ods.ALLOWED_USERS and 'folder' in root))
+        uid = request.args.get('uid','')
+        if not uid.isdigit() or int(uid) not in ods.ALLOWED_USERS:
+            return '',403
+        if op == 'auth':
+            return jsonify(ok=True)
+        if op == 'search':
+            terms = norm(request.args.get('q','')[:180]).split()[:12]
+            con = db()
+            try:
+                sql = 'select title,url from docs where '+(' and '.join(['instr(keywords,?)>0']*len(terms)) or '1')+' order by rowid desc limit 8'
+                return jsonify(items=con.execute(sql,terms).fetchall())
+            finally:
+                con.close()
+        if op != 'save' or request.args.get('cat') not in CATS or not 0 < (request.content_length or 0) <= 20000000:
+            return '',400
+        cat = request.args['cat']
+        original = request.args.get('name','')[:200]
+        note = request.args.get('note','')[:500]
+        data = request.get_data()
+        digest = hashlib.sha256(data).hexdigest()
+        name = re.sub(r'[^\w .()-]','_',original).strip(' .') or 'document'
+        stem, ext = os.path.splitext(name)
+        ref = re.search(r'\bODS\d{2}-\d{3,5}(?:-[A-Z0-9]{2,8}){0,3}',note.upper())
+        title = cat+'-'+digest[:16]+'_'+(ref.group()+'_' if ref else '')+stem[:94]+ext[:14]
+        with lock:
+            con = db()
+            try:
+                hit = con.execute('select title,url from docs where digest=?',(digest,)).fetchone()
+                if hit:
+                    return jsonify(title=hit[0],url=hit[1],duplicate=True)
+                token = ods.graph_access_token()
+                owner = ods.EMAIL_SENDER
+                parent = ROOT
+                for folder in (LIB,CATS[cat]):
+                    ods.create_onedrive_folder(token,owner,parent,folder)
+                    parent += '/'+folder
+                path = parent+'/'+title
+                url = ods.onedrive_user_url(owner,'root:/'+quote(path,safe='/'))
+                headers = {'Authorization':'Bearer '+token}
+                check = requests.get(url,headers=headers,timeout=8)
+                if check.status_code == 404:
+                    result = requests.put(url+':/content',headers={**headers,'Content-Type':'application/octet-stream','If-None-Match':'*'},data=data,timeout=45)
+                    result.raise_for_status()
+                    item = result.json()
+                else:
+                    check.raise_for_status()
+                    item = check.json()
+                    if requests.get(url+':/content',headers=headers,timeout=25).content != data:
+                        return '',409
+                if item.get('size') != len(data) or not item.get('webUrl','').startswith('https://'):
+                    return '',502
+                con.execute('insert into docs values(?,?,?,?)',(digest,title,item['webUrl'],norm(' '.join((title,original,note,CATS[cat])))))
+                con.commit()
+                return jsonify(title=title,url=item['webUrl'],duplicate=False)
+            finally:
+                con.close()
+
+install(app, ods_app)
