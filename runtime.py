@@ -377,8 +377,47 @@ def install(app, ods):
             root = ods.get_onedrive_item(ods.graph_access_token(),ods.EMAIL_SENDER,ROOT)
             return jsonify(ok=bool(ods.ALLOWED_USERS and 'folder' in root))
         uid = request.args.get('uid','')
-        if not uid.isdigit() or int(uid) not in ods.ALLOWED_USERS:
+        if not uid.isdigit():
             return '',403
+        uid = int(uid)
+        if op == 'owners':
+            return jsonify(ids=sorted(ods.ALLOWED_USERS)) if uid in ods.ALLOWED_USERS else ('',403)
+        if op == 'request':
+            name = request.args.get('name','').strip()[:90]
+            if not name:
+                return '',400
+            con = db()
+            try:
+                con.execute('create table if not exists library_access (uid integer primary key, name text, status text)')
+                current = con.execute('select status from library_access where uid=?',(uid,)).fetchone()
+                if not current:
+                    con.execute('insert into library_access values(?,?,?)',(uid,name,'pending'))
+                    con.commit()
+                return jsonify(status=current[0] if current else 'pending',new=current is None,owners=sorted(ods.ALLOWED_USERS) if current is None else [])
+            finally:
+                con.close()
+        if op in ('approve','deny'):
+            if uid not in ods.ALLOWED_USERS: return '',403
+            target = request.args.get('target','')
+            if not target.isdigit() or int(target) in ods.ALLOWED_USERS: return '',400
+            con = db()
+            try:
+                con.execute('create table if not exists library_access (uid integer primary key, name text, status text)')
+                row = con.execute('select name,status from library_access where uid=?',(int(target),)).fetchone()
+                if not row or row[1]!='pending': return '',404
+                con.execute('update library_access set status=? where uid=?',('approved' if op=='approve' else 'denied',int(target)))
+                con.commit()
+                return jsonify(status='approved' if op=='approve' else 'denied',name=row[0])
+            finally:
+                con.close()
+        if uid not in ods.ALLOWED_USERS:
+            con = db()
+            try:
+                con.execute('create table if not exists library_access (uid integer primary key, name text, status text)')
+                if con.execute('select status from library_access where uid=?',(uid,)).fetchone() != ('approved',):
+                    return '',403
+            finally:
+                con.close()
         if op == 'auth':
             return jsonify(ok=True)
         if op == 'search':
