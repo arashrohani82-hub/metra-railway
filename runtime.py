@@ -265,7 +265,7 @@ def clean(s):
     return ' '.join(re.findall(r'\w+',norm(s).replace('ي','ی').replace('ك','ک')))
 def classify_text(text):
     s=' '+clean(text[:180000])+' '
-    if re.search(r'\\b(phase (i|ii|1|2) esa|environmental site assessment|evaluation environnementale de site|etude environnementale de site|phase (i|ii|1|2) environmental)\\b',s[:12000]):
+    if re.search(r'\b(phase (i|ii|1|2) esa|environmental site assessment|evaluation environnementale de site|etude environnementale de site|phase (i|ii|1|2) environmental)\b',s[:12000]):
         return 'ESA'
     scores={k:sum(min(6,s.count(' '+clean(w)+' '))*(2 if ' ' in w else 1)
                   for row in rows for w in row.split('|')) for k,rows in TOPICS.items()}
