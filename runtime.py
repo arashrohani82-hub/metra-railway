@@ -390,8 +390,12 @@ def install(app, ods):
                         ((digest,label,raw,clean(raw)) for label,raw in info['pages']))
                 if hit:
                     if not con.execute('select 1 from library_pages where digest=?',(digest,)).fetchone():
-                        index_pages()
-                        con.commit()
+                        try:
+                            index_pages()
+                            con.commit()
+                        except Exception:
+                            con.rollback()
+                            ods.logger.exception('Metra Library reindex failed')
                     return jsonify(title=hit[0],url=hit[1],duplicate=True,status=info['status'])
                 token = ods.graph_access_token()
                 owner = ods.EMAIL_SENDER
@@ -410,14 +414,20 @@ def install(app, ods):
                 else:
                     check.raise_for_status()
                     item = check.json()
-                    if requests.get(url+':/content',headers=headers,timeout=25).content != data:
+                    if item.get('size') != len(data):
                         return '',409
                 if item.get('size') != len(data) or not item.get('webUrl','').startswith('https://'):
                     return '',502
                 con.execute('insert into docs values(?,?,?,?)',(digest,title,item['webUrl'],norm(' '.join((title,original,note,CATS[cat])))))
-                index_pages()
-                con.commit()
-                return jsonify(status=info["status"],title=title,url=item['webUrl'],duplicate=False)
+                try:
+                    index_pages()
+                    con.commit()
+                    indexed = True
+                except Exception:
+                    con.rollback()
+                    ods.logger.exception('Metra Library index failed after OneDrive upload')
+                    indexed = False
+                return jsonify(status=info["status"],title=title,url=item['webUrl'],duplicate=False,indexed=indexed)
             finally:
                 con.close()
 
