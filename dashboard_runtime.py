@@ -111,10 +111,12 @@ def available_months(workbook):
     return sorted(months, reverse=True)
 
 
-def dashboard_metrics(workbook, period='month', marketing=False, now=None):
+def dashboard_metrics(workbook, period='month', marketing=False, now=None, cutoff=None):
     """Aggregate management and source-attribution KPIs from List.xlsx."""
     now = now or datetime.now()
     start, end, label = _period_bounds(period, now)
+    if cutoff is not None:
+        end = min(end, cutoff)
     sheet_name = f'data {start.year}'
     if sheet_name not in workbook.sheetnames:
         raise RuntimeError(f'onglet {sheet_name} introuvable dans List.xlsx')
@@ -274,57 +276,149 @@ def show_month_picker(chat_id, marketing=False, page=0):
         legacy.tg(chat_id, f'❌ Liste des mois indisponible : {exc}')
 
 
-def dashboard_chart(metrics):
-    """Build a Telegram-ready PNG chart for the selected dashboard period."""
-    plt.style.use('seaborn-v0_8-whitegrid')
-    figure, axes = plt.subplots(1, 2, figsize=(11, 5.5))
-    figure.patch.set_facecolor('#f7faf8')
-    title = 'Marketing' if metrics['marketing'] else 'Tableau de bord'
-    figure.suptitle(f"{title} — {metrics['period_label']}", fontsize=17, fontweight='bold')
+def dashboard_chart(metrics, previous=None):
+    """Portrait PNG. Each report uses its own drawing context."""
+    from PIL import Image, ImageDraw, ImageFont
+    from functools import lru_cache
 
-    if metrics['marketing'] and metrics['sources']:
-        source_rows = metrics['sources'][:8]
-        names = [name for name, _ in source_rows][::-1]
-        offers = [item['offers'] for _, item in source_rows][::-1]
-        accepted = [item['accepted'] for _, item in source_rows][::-1]
-        revenue = [item['revenue'] for _, item in source_rows][::-1]
-        positions = range(len(names))
-        axes[0].barh([p + 0.2 for p in positions], offers, height=0.38, label='Offres', color='#4682b4')
-        axes[0].barh([p - 0.2 for p in positions], accepted, height=0.38, label='Acceptées', color='#2e8b57')
-        axes[0].set_yticks(list(positions), names)
-        axes[0].set_title('Performance par source')
-        axes[0].legend()
-        axes[1].barh(list(positions), revenue, color='#d79b32')
-        axes[1].set_yticks(list(positions), names)
-        axes[1].set_title('Revenus acceptés par source')
-        axes[1].set_xlabel('$')
+    m = metrics
+    ink, muted, green, mint = '#102942', '#506780', '#00796C', '#54E6C1'
+    white, track = '#FFFFFF', '#E5EDF4'
+    n, won, value = m['offers'], m['accepted'], m['revenue']
+    marketing = m['marketing']
+    rows = m['sources'][:8] if marketing else [
+        (label, m['statuses'].get(key, 0), color)
+        for key, label, color in zip(
+            ('Accept','In process','Hold','Refused','Closed'),
+            ('Acceptées','En cours','En attente','Refusées','Fermées'),
+            (green,'#3675E5','#E9AB38','#DF5B62','#74889F'))]
+    if not marketing:
+        other = n - sum(r[1] for r in rows)
+        if other:
+            rows.append(('Autres', other, muted))
+    step = 92 if marketing else 75
+    bottom = 850 + step * max(1, len(rows))
+    image = Image.new('RGB', (1080, bottom + 214), '#F1F5F9')
+    d = ImageDraw.Draw(image)
+
+    @lru_cache(None)
+    def font(size, bold):
+        name = 'DejaVuSans-Bold.ttf' if bold else 'DejaVuSans.ttf'
+        return ImageFont.truetype(os.path.join(matplotlib.get_data_path(), 'fonts', 'ttf', name), size)
+
+    def label(x, y, s, size=34, color=ink, bold=False, right=False, width=950):
+        s = str(s)
+        while size > 28 and font(size,bold).getlength(s) > width:
+            size -= 1
+        face = font(size,bold)
+        if face.getlength(s) > width:
+            s = s[:80]
+            while s and face.getlength(s + '…') > width:
+                s = s[:-1]
+            s += '…'
+        d.text((x,y),s,font=face,fill=color,anchor='rm' if right else 'lm')
+
+    def pct(a,b):
+        return f'{100*a/b:.1f} %'.replace('.', ',') if b else '—'
+
+    def bar(x,y,w,f,color):
+        d.rounded_rectangle((x,y,x+w,y+18),9,track)
+        length = int(w * min(1,max(0,f)))
+        if length:
+            d.rounded_rectangle((x,y,x+length,y+18),min(9,length//2),color)
+
+    d.rectangle((0,0,1080,324),ink)
+    label(54,54,'METRA   /   MARKETING' if marketing else 'METRA   /   OFFRES',33,mint,True)
+    label(1026,54,m['period_label'],36,white,True,True,470)
+    label(54,128,'Montant accepté',35,white)
+    label(54,211,_money(value),78,white,True,width=590)
+    label(1026,128,'Taux d’acceptation',34,white,False,True)
+    label(1026,211,pct(won,n),67,mint,True,True,370)
+    d.rounded_rectangle((32,282,1048,660),28,white)
+    for x,title,v in [
+        (62,'Offres acceptées',f'{won} / {n}'),
+        (405,'Total proposé',_money(m['quoted'])),
+        (745,'Moy. acceptée',_money(value/won) if won else '—')]:
+        label(x,340,title,32,muted,width=285)
+        label(x,397,v,43,ink,True,width=277)
+    label(62,480,'Montant accepté / total proposé',34)
+    label(1015,480,pct(value,m['quoted']),36,green,True,True,width=320)
+    bar(62,520,953,value/m['quoted'] if m['quoted'] else 0,green)
+    if previous and previous['offers']:
+        delta = value - previous['revenue']
+        label(62,598,'Accepté · ' + previous['period_label'].replace('date du ', 'au ') + ' · ' + _money(previous['revenue']),32,muted,width=625)
+        label(1015,598,('+' if delta>0 else '') + _money(delta),36,green if delta>=0 else '#B43A4A',True,True,310)
     else:
-        labels = ['Acceptées', 'En cours', 'En attente', 'Refusées', 'Fermées']
-        keys = ['Accept', 'In process', 'Hold', 'Refused', 'Closed']
-        colors = ['#2e8b57', '#4682b4', '#d79b32', '#c84c4c', '#777777']
-        counts = [metrics['statuses'].get(key, 0) for key in keys]
-        axes[0].bar(labels, counts, color=colors)
-        axes[0].set_title('Nombre d’offres par statut')
-        axes[0].tick_params(axis='x', rotation=25)
-        axes[0].set_ylabel('Nombre')
-        axes[1].bar(['Soumissions', 'Acceptées'], [metrics['quoted'], metrics['revenue']], color=['#4682b4', '#2e8b57'])
-        axes[1].set_title('Valeur financière')
-        axes[1].set_ylabel('$')
+        label(62,598,'Comparaison indisponible pour la période précédente',31,muted)
 
-    for axis in axes:
-        axis.spines[['top', 'right']].set_visible(False)
-    figure.tight_layout(rect=(0, 0, 1, 0.92))
+    d.rounded_rectangle((32,690,1048,bottom),28,white)
+    label(62,746,'Sources par montant accepté' if marketing else 'Répartition des offres',43,ink,True)
+    if marketing:
+        label(62,807,'Source',30,muted)
+        for x,title in [(550,'Gagnées / total'),(743,'Taux'),(1015,'Accepté')]:
+            label(x,807,title,28,muted,False,True)
+        for i,(name,item) in enumerate(rows):
+            y = 865 + step*i
+            label(62,y,name,33,ink,True,width=275)
+            label(550,y,f"{item['accepted']} / {item['offers']}",33,ink,False,True,190)
+            label(743,y,pct(item['accepted'],item['offers']),31,muted,False,True,180)
+            label(1015,y,_money(item['revenue']),34,green,True,True,255)
+            bar(62,y+30,953,item['revenue']/value if value else 0,green)
+        if not rows:
+            label(62,875,'Aucune offre sur cette période',33,muted)
+        missing = sum(v['offers'] for k,v in m['sources'] if k == 'Non indiqué')
+        title = f'Source non indiquée · {missing} / {n}'
+        note = f'Sources affichées · {len(rows)} / {len(m["sources"])}'
+    else:
+        label(62,807,'Statut',30,muted)
+        label(1015,807,'Nombre     /     Part',30,muted,False,True)
+        for i,(name,count,color) in enumerate(rows):
+            y = 866 + step*i
+            label(62,y,name,35)
+            bar(300,y-9,420,count/n if n else 0,color)
+            label(835,y,count,37,ink,True,True,105)
+            label(1015,y,pct(count,n),31,muted,False,True,165)
+        title = f"Suivi · {m['stale_count']} en cours depuis 14 j ou plus"
+        note = 'Montant proposé pour ces offres   ' + _money(m['stale_value'])
+    label(55,bottom+58,title,35,ink,True)
+    label(55,bottom+112,note,33,green,True)
+    label(55,bottom+173,'CAD   /   Offres regroupées par date d’envoi',28,muted)
     output = io.BytesIO()
-    figure.savefig(output, format='png', dpi=160, bbox_inches='tight')
-    plt.close(figure)
+    image.save(output,'PNG')
     output.seek(0)
     return output
 
 
+def _chart_for_period(workbook, period, marketing, now):
+    from datetime import timedelta
+    metrics = dashboard_metrics(workbook, period, marketing, now, datetime(now.year,now.month,now.day)+timedelta(days=1))
+    start, end, _ = _period_bounds(period, now)
+    prior = None
+    if period == 'year':
+        prior_date = datetime(start.year-1,1,1)
+        key = 'year'
+    else:
+        prior_date = start - timedelta(days=1)
+        key = prior_date.strftime('%Y-%m')
+    if start <= now and f'data {prior_date.year}' in workbook.sheetnames:
+        try:
+            cutoff = None
+            if now < end:
+                from calendar import monthrange
+                month = now.month if key == 'year' else prior_date.month
+                day = min(now.day, monthrange(prior_date.year,month)[1])
+                cutoff = datetime(prior_date.year,month,day) + timedelta(days=1)
+            prior = dashboard_metrics(workbook,key,marketing,prior_date,cutoff)
+            if cutoff:
+                prior['period_label'] = 'date du ' + (cutoff-timedelta(days=1)).strftime('%d/%m/%Y')
+        except RuntimeError:
+            logger.warning('Missing columns for previous period')
+    return metrics, dashboard_chart(metrics,prior)
+
+
 def show_dashboard_chart(chat_id, period='month', marketing=False):
     try:
-        metrics = dashboard_metrics(_load_workbook(), period, marketing)
-        image = dashboard_chart(metrics)
+        metrics, image = _chart_for_period(_load_workbook(), period, marketing, datetime.now())
         response = requests.post(
             f'https://api.telegram.org/bot{legacy.BOT_TOKEN}/sendPhoto',
             data={'chat_id': chat_id, 'caption': f"📈 {metrics['period_label']}"},
