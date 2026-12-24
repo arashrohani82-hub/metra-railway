@@ -221,6 +221,10 @@ def dashboard_buttons(marketing=False, period='month'):
             {'text': '📈 Graphique', 'callback_data': f'ods_dashboard_chart:{view}:{period}'},
             {'text': alternate_label, 'callback_data': f'ods_dashboard:{alternate_view}:{period}'},
         ],
+        [
+            {'text': '📊 12 mois · Nombre', 'callback_data': f'ods_dashboard_chart:counts:{period}'},
+            {'text': '💰 12 mois · CAD', 'callback_data': f'ods_dashboard_chart:amounts:{period}'},
+        ],
     ]
 
 
@@ -416,9 +420,96 @@ def _chart_for_period(workbook, period, marketing, now):
     return metrics, dashboard_chart(metrics,prior)
 
 
-def show_dashboard_chart(chat_id, period='month', marketing=False):
+def _monthly_events(workbook, year, now, amounts=False):
+    months = [[0, 0] for _ in range(12)]
+    missing = 0
+    found = False
+    for ws in workbook.worksheets:
+        if not (ws.title.lower().startswith('data ') and ws.title[5:].strip().isdigit()):
+            continue
+        headers = _sheet_headers(ws)
+        if not {'Description','Date','Status'} <= headers.keys():
+            continue
+        found = True
+        for row in ws.iter_rows(min_row=2, values_only=True):
+            def get(key):
+                return row[headers[key]-1] if key in headers else None
+            if not str(get('Description') or '').strip():
+                continue
+            sent = _date(get('Date'))
+            price = _amount(get('Price($)'))
+            if sent and sent.year == year and sent.date() <= now.date():
+                months[sent.month-1][0] += price if amounts else 1
+            if _status(get('Status')) != 'Accept':
+                continue
+            accepted = _date(get('Date of acceptation'))
+            if not accepted:
+                if not sent or sent.year <= year:
+                    missing += 1
+            elif accepted.year == year and accepted.date() <= now.date():
+                value = _amount(get('Accepted Price'))
+                months[accepted.month-1][1] += (value if value > 0 else price) if amounts else 1
+    if not found:
+        raise RuntimeError('Aucune feuille de données compatible')
+    return months, missing
+
+
+def _monthly_chart(workbook, period, amounts, now):
+    from PIL import Image, ImageDraw, ImageFont
+    year = _period_bounds(period,now)[0].year
+    months, missing = _monthly_events(workbook,year,now,amounts)
+    ink, blue, teal = '#102942','#3974DB','#008870'
+    image = Image.new('RGB',(1080,1580),'white')
+    d = ImageDraw.Draw(image)
+    def label(x,y,text,size,color=ink,right=False,width=950):
+        path = os.path.join(matplotlib.get_data_path(),'fonts','ttf','DejaVuSans-Bold.ttf')
+        while True:
+            font = ImageFont.truetype(path,size)
+            if font.getlength(str(text)) <= width or size <= 16:
+                break
+            size -= 1
+        d.text((x,y),str(text),font=font,anchor='rm' if right else 'lm',fill=color)
+    unit = 'Montants en CAD' if amounts else 'Nombre d’offres'
+    fmt = _money if amounts else str
+    d.rectangle((0,0,1080,236),ink)
+    label(48,55,'METRA   /   ' + unit,40,'white')
+    label(1032,55,year,46,'white',True)
+    for j,(name,color) in enumerate([('Envoyées','#94BFFF'),('Acceptées','#5FE5C3')]):
+        x = 48 + 520*j
+        label(x,125,name,33,color)
+        label(x,185,fmt(sum(pair[j] for pair in months)),53,'white',width=460)
+        label(775+j*260,286,name,32,[blue,teal][j],True)
+    label(48,286,'Mois',32)
+    peak = max(1,max(map(max,months)))
+    for i,pair in enumerate(months):
+        y = 373 + i*91
+        future = (year,i+1) > (now.year,now.month)
+        current = (year,i+1) == (now.year,now.month)
+        if current or i%2==0:
+            d.rectangle((0,y-45,1080,y+45),'#DFF6EF' if current else '#F2F6FB')
+        label(45,y,'Janv Févr Mars Avr Mai Juin Juil Août Sept Oct Nov Déc'.split()[i] + ('*' if current else ''),35,'#8899AA' if future else ink)
+        for j,color in enumerate([blue,teal]):
+            label(775+j*260,y,'—' if future else fmt(pair[j]),38,color,True,245)
+            length = round(360*pair[j]/peak)
+            top = y-26+j*31
+            if length>0:
+                d.rounded_rectangle((165,top,165+length,top+21),min(length//2,8),color)
+    label(45,1462,'Chaque offre est comptée à sa date d’envoi et, si acceptée,',29)
+    label(45,1505,'à sa date d’acceptation.  * Mois en cours.',29)
+    if missing:
+        label(45,1550,f'Acceptations sans date exclues (historique) : {missing}',27,'#A14914')
+    out = io.BytesIO()
+    image.save(out,'PNG')
+    out.seek(0)
+    return {'period_label':f'{unit} · {year}'},out
+
+
+def show_dashboard_chart(chat_id, period='month', marketing=False, mode=None):
     try:
-        metrics, image = _chart_for_period(_load_workbook(), period, marketing, datetime.now())
+        if mode in ("counts","amounts"):
+            metrics, image = _monthly_chart(_load_workbook(), period, mode == "amounts", datetime.now())
+        else:
+            metrics, image = _chart_for_period(_load_workbook(), period, marketing, datetime.now())
         response = requests.post(
             f'https://api.telegram.org/bot{legacy.BOT_TOKEN}/sendPhoto',
             data={'chat_id': chat_id, 'caption': f"📈 {metrics['period_label']}"},
@@ -484,7 +575,7 @@ def handle_update_dashboard(data):
             return
         _answer_callback(cb)
         _, view, period = cdata.split(':', 2)
-        legacy.executor.submit(show_dashboard_chart, chat_id, period, view == 'marketing')
+        legacy.executor.submit(show_dashboard_chart, chat_id, period, view == 'marketing', view)
         return
     if cdata.startswith('ods_dashboard:'):
         if actor_id not in legacy.ALLOWED_USERS:
