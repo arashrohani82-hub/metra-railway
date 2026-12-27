@@ -1,4 +1,7 @@
 import io
+import os
+import time
+from invoice_pdf_index import InvoiceIndex, version_key
 import invoice_fees
 import invoice_fee_flow
 import logging
@@ -18,6 +21,7 @@ legacy = preview.legacy
 runtime = preview.runtime
 fixed = runtime.base
 logger = logging.getLogger(__name__)
+_invoice_index = InvoiceIndex(os.path.join(legacy.DATA_DIR, 'invoice_pdf_index.sqlite3'))
 
 
 def show_billing_address(chat_id, uid):
@@ -245,29 +249,59 @@ def project_billed_total(data):
     total = 0.0
     matched = []
 
+    started = time.monotonic()
+    hits = downloads = 0
     for item in items:
         name = str(item.get('name') or '')
         if not name.lower().endswith('.pdf') or not _could_be_project_invoice(name, token_key):
             continue
+        key = version_key(owner, root, item, token_key)
         try:
-            content = _download_onedrive_file(token, owner, f'{root}/{name}')
-            text = _pdf_text(content)
-            if is_extra_service_invoice(text):
-                continue
-            normalized = re.sub(r'\s+', '', text).upper()
-            if re.sub(r'\s+', '', token_key).upper() not in normalized:
-                continue
-            metadata = PdfReader(io.BytesIO(content)).metadata or {}
-            base = re.fullmatch(r'Metra contract HT=([0-9]+[.][0-9]{2})', metadata.get('/Subject') or '')
-            subtotal = float(base[1]) if base else _subtotal_from_text(text)
-            if subtotal is None:
-                logger.warning('Could not read subtotal from invoice %s', name)
-                continue
+            found, subtotal = _invoice_index.get(key)
+        except Exception:
+            logger.warning('Invoice index read failed; using source PDF')
+            found, subtotal = False, None
+        if found:
+            hits += 1
+        else:
+            downloads += 1
+            try:
+                content = _download_onedrive_file(token, owner, f'{root}/{name}')
+                text = _pdf_text(content)
+                normalized = re.sub(r'\s+', '', text).upper()
+                if not text.strip():
+                    raise ValueError('PDF text unavailable')
+                if is_extra_service_invoice(text) or re.sub(r'\s+', '', token_key).upper() not in normalized:
+                    subtotal = None
+                else:
+                    metadata = PdfReader(io.BytesIO(content)).metadata or {}
+                    base = re.fullmatch(r'Metra contract HT=([0-9]+[.][0-9]{2})', metadata.get('/Subject') or '')
+                    subtotal = float(base[1]) if base else _subtotal_from_text(text)
+                    if subtotal is None:
+                        raise ValueError('Invoice subtotal unavailable')
+                # Recheck the current file version before storing a path-based read.
+                if key is not None:
+                    owner_q = urllib.parse.quote(owner, safe='')
+                    item_q = urllib.parse.quote(str(item['id']), safe='')
+                    response = requests.get(
+                        f'https://graph.microsoft.com/v1.0/users/{owner_q}/drive/items/{item_q}',
+                        headers={'Authorization': f'Bearer {token}'},
+                        params={'$select': 'id,eTag,name'}, timeout=15)
+                    if response.status_code != 200 or version_key(owner, root, response.json(), token_key) != key:
+                        raise RuntimeError('Invoice changed during reconciliation')
+                    try:
+                        _invoice_index.put(key, subtotal)
+                    except Exception:
+                        logger.warning('Invoice index write failed; using source PDF')
+            except Exception as exc:
+                # Never undercount a potentially relevant invoice on read failure.
+                raise RuntimeError(f'Verification facture impossible: {name}') from exc
+        if subtotal is not None:
             total += subtotal
             matched.append({'name': name, 'subtotal': subtotal})
-        except Exception as exc:
-            logger.warning('Cumulative invoice scan skipped %s: %s', name, exc)
 
+    logger.info('Invoice PDF index: hits=%s downloads=%s elapsed=%.3fs',
+                hits, downloads, time.monotonic() - started)
     logger.info(
         'Project cumulative invoicing: project=%s invoices=%s subtotal=%.2f',
         token_key,
