@@ -1970,7 +1970,7 @@ def list_onedrive_children(token, sender, parent_path):
     url = onedrive_user_url(sender, f"root:/{encoded_path}:/children")
     headers = {'Authorization': f'Bearer {token}'}
     items = []
-    params = {'$select': 'name,folder,webUrl', '$top': '999'}
+    params = {'$select': 'id,name,folder,webUrl,eTag,cTag,size,lastModifiedDateTime', '$top': '999'}
     while url:
         response = req.get(url, headers=headers, params=params, timeout=30)
         if response.status_code != 200:
