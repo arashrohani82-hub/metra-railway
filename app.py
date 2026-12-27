@@ -1504,22 +1504,45 @@ def microsoft_email_config():
     return config
 
 
+# Process-local OAuth cache. Never persist or log bearer tokens.
+_graph_token_lock = threading.Lock()
+_graph_token_cache = {}
+
 def graph_access_token():
     config = microsoft_email_config()
-    response = req.post(
-        f"https://login.microsoftonline.com/{config['MS_TENANT_ID']}/oauth2/v2.0/token",
-        data={
-            'client_id': config['MS_CLIENT_ID'],
-            'client_secret': config['MS_CLIENT_SECRET'],
-            'scope': 'https://graph.microsoft.com/.default',
-            'grant_type': 'client_credentials',
-        },
-        timeout=20,
-    )
-    if response.status_code != 200:
-        logger.error("Microsoft token error: %s %s", response.status_code, response.text[:300])
-        raise RuntimeError("Authentification Microsoft 365 impossible.")
-    return response.json()['access_token']
+    identity = (config['MS_TENANT_ID'], config['MS_CLIENT_ID'], config['MS_CLIENT_SECRET'])
+    with _graph_token_lock:
+        now = time.monotonic()
+        if (_graph_token_cache.get('identity') == identity
+                and now < _graph_token_cache.get('refresh_at', 0)):
+            logger.debug("Microsoft Graph token cache hit")
+            return _graph_token_cache['token']
+        started = time.monotonic()
+        response = req.post(
+            f"https://login.microsoftonline.com/{config['MS_TENANT_ID']}/oauth2/v2.0/token",
+            data={
+                'client_id': config['MS_CLIENT_ID'],
+                'client_secret': config['MS_CLIENT_SECRET'],
+                'scope': 'https://graph.microsoft.com/.default',
+                'grant_type': 'client_credentials',
+            },
+            timeout=20,
+        )
+        if response.status_code != 200:
+            logger.error("Microsoft token request failed: HTTP %s", response.status_code)
+            raise RuntimeError("Authentification Microsoft 365 impossible.")
+        payload = response.json()
+        token = payload['access_token']
+        try:
+            lifetime = max(0, int(payload.get('expires_in', 0)))
+        except (ValueError, TypeError, OverflowError):
+            lifetime = 0
+        _graph_token_cache.clear()
+        if lifetime > 120:
+            _graph_token_cache.update(identity=identity, token=token,
+                                      refresh_at=started + lifetime - 120)
+        logger.info("Microsoft Graph token refreshed (cache lifetime %ss)", max(0, lifetime - 120))
+        return token
 
 
 def safe_archive_filename(value):
